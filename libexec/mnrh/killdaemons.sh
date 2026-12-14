@@ -33,6 +33,13 @@ main() {
     shift
   done
 
+  # ps — setuid-программа, песочница proxy-сессии Claude Code запрещает ее запуск, и пустой список врал бы «демонов нет»
+  if ! ps -p $$ -o pid= >/dev/null 2>&1; then
+    echo "Список процессов прочитать не удалось: запуск ps запрещен (песочница proxy-сессии Claude Code или нет прав)." >&2
+    echo "Демоны отсюда не видны. Запусти в обычном терминале, а из proxy-сессии через agentmeister host-run." >&2
+    return 1
+  fi
+
   local rows=() line
   while IFS= read -r line; do
     [ -n "$line" ] && rows+=("$line")

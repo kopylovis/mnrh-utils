@@ -28,6 +28,23 @@ def run(cmd, timeout=30, env=None):
         return ""
 
 
+PS_BLOCKED = ("Список процессов прочитать не удалось: запуск ps и top запрещен (песочница proxy-сессии Claude Code "
+              "или нет прав).")
+PS_BLOCKED_HINT = ("Демоны, сироты и сессии отсюда не видны и не остановятся. Запусти команду в обычном терминале, "
+                   "а из proxy-сессии через agentmeister host-run.")
+
+
+def ps_allowed():
+    """ps и top — setuid-программы, песочница proxy-сессии запрещает их запуск (pgrep при этом работает)."""
+    try:
+        subprocess.run(["ps", "-p", str(os.getpid()), "-o", "pid="], capture_output=True, timeout=10)
+    except PermissionError:
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return True
+
+
 def paint(text, code):
     return f"\033[{code}m{text}\033[0m" if TTY else text
 
