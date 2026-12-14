@@ -126,7 +126,7 @@ AGENTMEISTER_PATHS = tuple(os.path.join(d, "agentmeister")
 
 
 def agentmeister_path():
-    """Путь к agentmeister: mnrh agentmeister, todo, shot и deps передают ему все аргументы."""
+    """Путь к agentmeister: mnrh agentmeister, todo и shot передают ему все аргументы."""
     forced = os.environ.get("MNRH_AGENTMEISTER")
     if forced is not None:
         return forced if os.access(forced, os.X_OK) else None

@@ -27,7 +27,8 @@
 ```
 mnrh init setup       первая настройка: папка с проектами, подключение к Claude Code
 mnrh agentmeister …  Claude Code в проекте, сессии, /restart, прокси, MCP: отдельная программа agentmeister
-mnrh todo, shot, deps бэклог проекта, снимок окна, устаревшие зависимости Gradle (тоже agentmeister)
+mnrh todo, shot      бэклог проекта, снимок окна (тоже agentmeister)
+mnrh deps             устаревшие зависимости Gradle в gradle/libs.versions.toml
 mnrh doctor status    проверка системы, коротким списком с подсказками
 mnrh doctor --full    ещё обновления macOS и целостность Homebrew
 mnrh disk status      что можно почистить на диске
@@ -133,12 +134,12 @@ make install
 ## Требования
 
 macOS, bash и `/usr/bin/python3` из Xcode Command Line Tools
-(`xcode-select --install`). От Homebrew утилита не зависит. Для `mnrh agentmeister`, `todo`, `shot` и `deps`
+(`xcode-select --install`). От Homebrew утилита не зависит. Для `mnrh agentmeister`, `todo` и `shot`
 нужен [agentmeister](https://github.com/kopylovis/agentmeister).
 
 ## Claude Code: agentmeister
 
-`mnrh agentmeister`, `mnrh todo`, `mnrh shot` и `mnrh deps` теперь в отдельной программе
+`mnrh agentmeister`, `mnrh todo` и `mnrh shot` теперь в отдельной программе
 [agentmeister](https://github.com/kopylovis/agentmeister). Формула mnrh ставит ее как зависимость, а эти
 команды передают ей все аргументы: `mnrh agentmeister kcalm -x` то же, что `agentmeister kcalm -x`. Старое имя `mnrh claude` тоже работает. Без mnrh
 agentmeister ставится сам по себе: `brew install kopylovis/tap/agentmeister`. Как он работает, описано в его README.
@@ -290,6 +291,23 @@ mnrh build-tools                        что стоит и кому нужно
 mnrh build-tools update                 выбрать проекты в списке (<проект> -y, --all -y, --version)
 mnrh build-tools clean                  удалить ненужные проектам
 ```
+
+## Устаревшие зависимости: `mnrh deps`
+
+Разбирает `gradle/libs.versions.toml` (версии, библиотеки, плагины), сверяет с Google Maven,
+Maven Central и Gradle Plugin Portal и показывает, что обновилось, насколько (мажорная,
+минорная, патч) и какие библиотеки на этой версии. Еще версию Gradle wrapper и что
+обновлять вместе: Kotlin и KSP, AGP и Gradle, Compose Multiplatform и Kotlin. Варианты
+вроде `-jre`/`-android` сравниваются только между собой, alpha/beta/rc только с `--pre`.
+Ответы репозиториев кешируются на 6 часов в `~/.cache/mnrh/maven`. Ничего не меняет.
+
+```
+mnrh deps                               текущий проект, а если в нем нет каталога, все
+mnrh deps <проект>                      один проект (имя папки или путь)
+mnrh deps --pre                         вместе с alpha, beta, rc
+```
+
+Claude зовет ее через скилл `gradle-deps` в `~/.claude/skills`.
 
 ## Что показывает `mnrh repos`
 
