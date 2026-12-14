@@ -9,8 +9,8 @@ import time
 from collections import defaultdict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (HOME, adb_path, bundle_info, confirm, gradle_versions_in_use, has_flag, parse_env, projects,
-                     tilde)
+from mnrhlib import (HOME, PS_BLOCKED, PS_BLOCKED_HINT, adb_path, bundle_info, confirm, gradle_versions_in_use, has_flag,
+                     parse_env, projects, ps_allowed, tilde)
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0].isalpha() and args[0] not in ("clean", "status", "watch", "tune")):
@@ -49,6 +49,10 @@ if "-n" in args:
 
 CLEAN_HINT = "mnrh ram clean"
 NO_PROCESSES = "Список процессов прочитать не удалось: ps и top ничего не вернули (песочница или нет прав)."
+
+
+def no_processes():
+    return PS_BLOCKED if not ps_allowed() else NO_PROCESSES
 UNITS = {"B": 1 / 1048576, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576}
 BUSY_CPU = 5.0
 DEFAULT_KEYS = {"gradle", "gradle-stale", "kotlin", "sim", "orphan"}
@@ -238,7 +242,7 @@ def signed(mb):
 def watch():
     rows = collect()
     if not rows:
-        sys.exit(NO_PROCESSES)
+        sys.exit(no_processes())
     start = {label: g[0] for label, g in grouped(rows).items()}
     first = memory_state()
     if not sys.stdout.isatty():
@@ -276,7 +280,7 @@ def show():
         print("macOS уже не хватает памяти, она сжимает страницы и уводит их в swap. Освободить: " + CLEAN_HINT)
     print()
     if not rows:
-        print(NO_PROCESSES)
+        print(no_processes())
         print("Общие цифры выше верные, разбивки по приложениям нет.")
         return
 
@@ -635,8 +639,8 @@ def stop(chosen):
 def clean():
     rows = collect()
     if not rows:
-        print(NO_PROCESSES)
-        print("Демоны не видны, остановить можно только симуляторы и эмуляторы.\n")
+        print(no_processes())
+        print(PS_BLOCKED_HINT + " Здесь можно остановить только симуляторы.\n")
     targets = find_targets(rows)
     marked = wanted_keys()
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and not has_flag(args, "-y", "--yes")
@@ -687,6 +691,9 @@ def clean():
     if left and not interactive:
         print("Больше всего еще держат приложения: " + ", ".join(f"{t['name']} {fmt(t['mb']).strip()}" for t in left)
               + f". Закрыть их: {CLEAN_HINT} --apps")
+    if not rows:
+        # процессов не видно: «нечего останавливать» тут не значит, что все чисто
+        sys.exit(1)
 
 
 GRADLE_PROPS = os.path.join(HOME, ".gradle", "gradle.properties")

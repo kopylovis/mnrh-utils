@@ -29,7 +29,7 @@ test:
 	@./bin/mnrh ram -n 1 >/dev/null
 	@./bin/mnrh ram status -n 1 >/dev/null
 	@./bin/mnrh mem status -n 1 >/dev/null
-	@./bin/mnrh killdaemons -l >/dev/null
+	@./bin/mnrh killdaemons -l >/dev/null 2>&1 || ./bin/mnrh killdaemons -l 2>&1 | grep -q 'запуск ps запрещен'
 	@./bin/mnrh kotlin -h | grep -q 'kotlin update'
 	@./bin/mnrh kotlin status >/dev/null
 	@./bin/mnrh kotlin update </dev/null >/dev/null 2>&1; test $$? -eq 2

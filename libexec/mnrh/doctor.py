@@ -8,8 +8,8 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import BAD, HOME, OK, WARN, git_versions, human, has_flag, macos_path_entry, paint, run, settings_path, \
-    tilde, version_key
+from mnrhlib import BAD, HOME, OK, WARN, git_versions, human, has_flag, macos_path_entry, paint, ps_allowed, run, \
+    settings_path, tilde, version_key
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help"):
@@ -83,6 +83,8 @@ def check_memory():
         total = sum(mem.get(p, 0) for p in daemons)
         level = "warn" if total > 1073741824 else "ok"
         item(level, f"демоны сборки: {len(daemons)}, держат {human(total)}", "mnrh killdaemons stop" if level == "warn" else None)
+    elif not ps_allowed():
+        item("warn", "демоны сборки не видны: запуск ps запрещен (песочница proxy-сессии)", "mnrh ram в обычном терминале")
     else:
         item("ok", "демонов сборки нет")
 
