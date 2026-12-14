@@ -105,8 +105,10 @@ test:
 	@! ./bin/mnrh no-such-command >/dev/null 2>&1
 	@bash -n libexec/mnrh/lib/agentmeister.sh
 	@zsh -n share/mnrh/restart.zsh
-	@for c in agentmeister claude todo shot deps; do MNRH_AGENTMEISTER=/nonexistent ./bin/mnrh $$c -h 2>&1 >/dev/null | grep -q 'brew install kopylovis/tap/agentmeister' || { echo "mnrh $$c без agentmeister"; exit 1; }; done
+	@for c in agentmeister claude todo shot; do MNRH_AGENTMEISTER=/nonexistent ./bin/mnrh $$c -h 2>&1 >/dev/null | grep -q 'brew install kopylovis/tap/agentmeister' || { echo "mnrh $$c без agentmeister"; exit 1; }; done
 	@MNRH_AGENTMEISTER=/bin/echo ./bin/mnrh todo add x | grep -qx 'todo add x'
+	@./bin/mnrh deps -h | grep -q 'libs.versions.toml'
+	@MNRH_PROJECTS=/var/empty ./bin/mnrh deps nope >/dev/null; test $$? -eq 1
 	@MNRH_AGENTMEISTER=/bin/echo ./bin/mnrh agentmeister setup --country KZ | grep -qx 'setup --country KZ'
 	@MNRH_AGENTMEISTER=/bin/echo ./bin/mnrh claude setup | grep -qx 'setup'
 	@find libexec -name __pycache__ -type d -exec rm -rf {} +
