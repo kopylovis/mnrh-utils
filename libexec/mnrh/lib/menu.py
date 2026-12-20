@@ -729,7 +729,7 @@ def run_framed(screen, argv, title, env=None):
     child_env = dict(os.environ if env is None else env, MNRH_IN_FRAME="1")
     # программе нужен обычный терминал: ввод строки, вопросы да или нет; свои меню она включит сама
     termios.tcsetattr(screen.fd, termios.TCSADRAIN, screen.saved)
-    # Ctrl+C прерывает программу, а меню остается: себе SIGINT игнорируем, программе возвращаем обычный
+    # SIGINT получает дочерняя команда. Код 130 закрывает меню.
     import signal
     old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
@@ -880,28 +880,14 @@ def drive(fd, menu):
         attrs[3] &= ~termios.ISIG
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
         return menu.run()
+    except Quit:
+        sys.exit(130)
     except Cancel:
         return None
     finally:
         menu.clear()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         menu.write(SHOW)
-
-
-def panel(items, title="", default=0, describe=None, heads=("", ""), hint="", fallback=None):
-    """Главное меню на весь экран. В маленьком терминале (меньше 60 на 14) fallback. Ответ: индекс или None."""
-    if not items or all(key is None for key, _ in items):
-        return None
-    fd = os.open("/dev/tty", os.O_RDWR)
-    big = roomy(fd)
-    os.close(fd)
-    if not big:
-        return fallback() if fallback else pick(items, title=title, default=default)
-    with Screen() as screen:
-        try:
-            return Panel(screen.fd, items, title, default, describe, heads, hint).run()
-        except Cancel:
-            return None
 
 
 def heading(title):
@@ -921,7 +907,7 @@ def pick(items, title="", label="", start=1, default=0, marked=None, summary=Non
                 choice = screen.pick(items, title, default, describe, start, back=esc or tr("выход", "quit"),
                                      marked=marked, summary=summary)
             except Quit:
-                choice = None
+                sys.exit(130)
         if choice is not None and label and marked is None:
             fd = os.open("/dev/tty", os.O_WRONLY)
             os.write(frame_fd(fd), f"{label}: \x1b[1m{items[choice][0]}\x1b[0m\r\n".encode())
@@ -951,6 +937,14 @@ def frame_fd(fd):
         sys.stdout.flush()
         return 1
     return fd
+
+
+def ask_text(prompt):
+    with Screen() as screen:
+        try:
+            return screen.ask(prompt)
+        except Quit:
+            sys.exit(130)
 
 
 def secret(prompt):
@@ -1002,7 +996,9 @@ def choice(question, options, default=0, back=None, esc=None):
             elif key in ("\r", "\n"):
                 result = options[sel][0]
                 break
-            elif key in ("\x1b", "\x03", "\x04"):
+            elif key == "\x03":
+                sys.exit(130)
+            elif key in ("\x1b", "\x04"):
                 result = back
                 break
             elif key.lower() in keys:

@@ -1,3 +1,4 @@
+import difflib
 import glob
 import os
 import re
@@ -8,19 +9,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (BAD, CONFIG, HOME, OK, WARN, confirm, du_bytes, has_flag, human, login_path, macos_path_entry, paint,
+from mnrhlib import (result, BAD, CONFIG, HOME, OK, WARN, confirm, du_bytes, has_flag, human, login_path, macos_path_entry, paint,
                      projects, projects_dir, run, tilde, version_key)
 
 args = sys.argv[1:]
-FLAGS = ("-a", "--all", "-n", "--dry-run", "-y", "--yes")
+FLAGS = ("--packages", "--macports", "-a", "--all", "-n", "--dry-run", "-y", "--yes")
 if has_flag(args, "-h", "--help") or [a for a in args if a not in FLAGS + ("status", "clean")]:
     print("mnrh path            меню с действиями (без терминала — то же, что status)")
     print("mnrh path status     мусор в PATH и лишние копии git, java, python, node, ruby, go…")
     print("                     ничего не меняет, только показывает, что и где убрать")
     print("mnrh path -a         весь PATH по порядку и все копии, включая системные")
-    print("mnrh path clean      убрать безопасное: мёртвые строки в файлах оболочки, битые ярлыки,")
-    print("                     сломанный MacPorts, старый go, лишнюю JDK той же версии, openssl@1.1")
-    print("                     файлы оболочки — с бэкапом, остальное — в Корзину. -n показать план, -y без вопроса")
+    print("mnrh path clean             простые строки PATH с бэкапом и битые ссылки")
+    print("mnrh path clean --packages   отдельно старые версии, JDK и пакеты Homebrew")
+    print("mnrh path clean --macports   отдельно сломанная установка MacPorts")
+    print("                            -n показать план, -y без вопроса")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 ALL = has_flag(args, "-a", "--all")
 OLD_BREW = (("openssl@1.1", "не поддерживается с 2023"), ("python@3.9", "устарел"),
@@ -309,7 +311,10 @@ def macports_broken():
 def brew_leftovers():
     if not os.path.exists(BREW):
         return []
-    installed = set(run([BREW, "list", "--formula", "-1"]).split())
+    inventory = result([BREW, "list", "--formula", "-1"])
+    if inventory.returncode:
+        return []
+    installed = set(inventory.stdout.split())
     etc = os.path.join(os.path.dirname(os.path.dirname(BREW)), "etc")
     return [os.path.join(etc, old) for old, _ in OLD_BREW
             if old not in installed and os.path.isdir(os.path.join(etc, old))]
@@ -318,8 +323,17 @@ def brew_leftovers():
 def old_brew():
     if not os.path.exists(BREW):
         return []
-    installed = set(run([BREW, "list", "--formula", "-1"]).split())
-    return [(old, why, run([BREW, "uses", "--installed", old]).split()) for old, why in OLD_BREW if old in installed]
+    inventory = result([BREW, "list", "--formula", "-1"])
+    if inventory.returncode:
+        return []
+    installed = set(inventory.stdout.split())
+    found = []
+    for old, why in OLD_BREW:
+        if old in installed:
+            uses = result([BREW, "uses", "--installed", old])
+            if not uses.returncode:
+                found.append((old, why, uses.stdout.split()))
+    return found
 
 
 def check_versions():
@@ -365,7 +379,7 @@ def check_versions():
         size = human(du_bytes("/opt/local"))
         if broken:
             say(BAD, f"MacPorts в /opt/local ({size}) не работает — поставлен под другую версию macOS",
-                "убрать /opt/local из PATH (~/.zprofile) и удалить: sudo rm -rf /opt/local")
+                "проверь установку и план · mnrh path clean --macports -n")
         else:
             say(WARN, f"MacPorts в /opt/local ({size}) рядом с Homebrew", "две системы пакетов путают PATH")
 
@@ -395,7 +409,7 @@ def read_first(path):
 def pins(kind):
     manager, _, glob_file, names, tool_name = MANAGERS[kind]
     found = []
-    for root in projects() + [projects_dir(), HOME]:
+    for root in projects(include_worktrees=True) + [projects_dir(), HOME]:
         for sub in PIN_DIRS:
             base = os.path.join(root, sub)
             for n in names:
@@ -493,7 +507,8 @@ def shadowed_brew(path):
             if not bins or any(w and os.path.realpath(w).startswith(f"/opt/homebrew/Cellar/{formula}/")
                                for w in winners.values()):
                 continue
-            if run([BREW, "uses", "--installed", formula]).split():
+            uses = result([BREW, "uses", "--installed", formula])
+            if uses.returncode or uses.stdout.strip():
                 continue
             winner = tilde(files[0])
             out.append((formula, f"{tool} работает из {winner}, копия из Homebrew перекрыта и ни от чего не зависит"))
@@ -573,46 +588,34 @@ def check_spare(path):
 # ---------- чистка ----------
 
 def rc_edits(path):
-    """{файл: (строки без мусора, [что убрано])} и строки PATH из ~/.zshenv, которые надо перенести."""
-    macports = macports_broken()
-    move_zshenv = "/usr/ucb" in path
-    edits, moved = {}, []
-    for short, full in rc_files():
-        lines = open(full, encoding="utf-8", errors="replace").read().split("\n")
-        drop, seen = set(), {}
-        for i, line in enumerate(lines):
-            key = line.strip()
-            if not key or key.startswith("#"):
-                continue
-            dead = dead_paths(line)
-            dup = key in seen and ("PATH" in key or key.startswith((".", "source", "[", "eval")))
-            if dead and all_dead(line) or dup or (macports and "/opt/local" in line):
-                drop.add(i)
-            elif short == "~/.zshenv" and move_zshenv and re.search(r"\bPATH=", line):
-                drop.add(i)
-                moved.append(line)
-            seen.setdefault(key, i)
-        # комментарий прямо над убранной строкой («# Add RVM to PATH…», «# MacPorts») — тоже
-        for i in sorted(drop):
-            j = i - 1
-            while j >= 0 and lines[j].lstrip().startswith("#") and j not in drop:
-                drop.add(j)
-                j -= 1
-        if drop:
-            kept = [line for i, line in enumerate(lines) if i not in drop]
-            text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
-            gone = [lines[i].strip() for i in sorted(drop) if not lines[i].lstrip().startswith("#")]
-            edits[full] = (text + "\n" if text else "", gone)
-    return edits, moved
-
-
-def all_dead(line):
-    """Строка ссылается только на то, чего нет (в строке PATH не осталось ни одной живой папки)."""
-    m = re.search(r"\bPATH=(\"[^\"]*\"|'[^']*'|\S+)", line)
-    if not m:
-        return True
-    parts = [expand(t) for t in m.group(1).strip("\"'").split(":") if "PATH" not in t]
-    return all(p and not os.path.exists(p) for p in parts)
+    edits = {}
+    assignment = re.compile(r'(?:export +)?PATH="?(?P<value>[^"\s]+)"?')
+    directory = re.compile(r"(?:/|\$HOME/)[a-zA-Z0-9_./+-]+")
+    for _, full in rc_files():
+        if os.path.islink(full):
+            continue
+        try:
+            with open(full, encoding="utf-8", newline="") as stream:
+                original = stream.read()
+        except (OSError, UnicodeError):
+            continue
+        lines = original.splitlines(keepends=True)
+        statements = [line.rstrip("\r\n") for line in lines if line.strip() and not line.lstrip().startswith("#")]
+        if not all(assignment.fullmatch(line) and line.count('"') in (0, 2) for line in statements):
+            continue
+        kept = []
+        for line in lines:
+            match = assignment.fullmatch(line.rstrip("\r\n"))
+            if match:
+                parts = match["value"].split(":")
+                if len(parts) == 2 and "$PATH" in parts:
+                    other = parts[1] if parts[0] == "$PATH" else parts[0]
+                    if directory.fullmatch(other) and not os.path.lexists(os.path.expandvars(other)):
+                        continue
+            kept.append(line)
+        if kept != lines:
+            edits[full] = (original, "".join(kept))
+    return edits
 
 
 def trash(target):
@@ -624,58 +627,84 @@ def trash(target):
         (os.path.islink(target) or not os.path.isdir(target) or os.access(target, os.W_OK))
     if mine and subprocess.run(cmd, stderr=subprocess.DEVNULL).returncode == 0:
         return True
-    return subprocess.run(["sudo"] + cmd).returncode == 0
+    return ("--packages" in args or "--macports" in args) and subprocess.run(["sudo"] + cmd).returncode == 0
 
 
 def clean(path):
     plan = []  # (текст, действие)
-    edits, moved = rc_edits(path)
-    backup = os.path.join(os.path.dirname(CONFIG), "backup", "path-" + time.strftime("%Y%m%d-%H%M%S"))
+    from mnrhlib import clean_options
+    dry = clean_options(args[1:], "--packages", "--macports")
+    if "--macports" in args and "--packages" in args:
+        sys.exit("Выбери одно действие за раз.")
+    if "--macports" in args:
+        if os.path.exists("/opt/local/bin/port") and macports_broken():
+            plan.append(("MacPorts · службы и вся папка /opt/local в Корзину", macports_remove))
+        elif os.path.isdir("/Applications/MacPorts") and not os.path.exists("/opt/local"):
+            plan.append(("/Applications/MacPorts · остатки установки в Корзину", macports_remove))
+        elif os.path.isdir("/opt/local") and not os.path.exists("/opt/local/bin/port"):
+            sys.exit("Не удалось подтвердить, что /opt/local принадлежит MacPorts. Оставил на месте.")
+    elif "--packages" in args:
+        plan.extend(package_actions(path))
+    else:
+        edits = rc_edits(path)
+        backup = os.path.join(os.path.dirname(CONFIG), "backup", "path-" + str(time.time_ns()))
 
-    def write_rc():
-        os.makedirs(backup, exist_ok=True)
-        zshrc = os.path.join(HOME, ".zshrc")
-        touched = set(edits) | ({zshrc} if moved else set())
-        for f in touched:
-            shutil.copy2(f, backup)
-        for f, (text, _) in edits.items():
-            if text:
-                open(f, "w").write(text)
-            else:
-                trash(f)
-        if moved:
-            with open(zshrc, "a") as fh:
-                fh.write("\n# перенесено из ~/.zshenv (mnrh path clean)\n" + "\n".join(moved) + "\n")
-        return True
+        def write_rc():
+            for f, (original, _) in edits.items():
+                with open(f, encoding="utf-8", newline="") as stream:
+                    if os.path.islink(f) or stream.read() != original:
+                        return False
+            os.makedirs(backup, mode=0o700)
+            for f in edits:
+                shutil.copy2(f, backup)
+            for f, (_, text) in edits.items():
+                with open(f, "w", encoding="utf-8", newline="") as stream:
+                    stream.write(text)
+            return True
 
-    for f, (text, gone) in edits.items():
-        gone = [g for g in gone if g not in [m.strip() for m in moved]]
-        if not gone:
-            continue
-        what = "файл станет пустым — в Корзину" if not text else f"убрать строк: {len(gone)}"
-        plan.append((f"{tilde(f)}: {what}" + "".join(f"\n        {g if len(g) <= 100 else g[:99] + '…'}"
-                                                    for g in gone), None))
-    if moved:
-        zshenv = os.path.join(HOME, ".zshenv")
-        empty = zshenv in edits and not edits[zshenv][0]
-        plan.append(("перенести из ~/.zshenv в ~/.zshrc" + (", ~/.zshenv станет пустым — в Корзину" if empty else "") +
-                     "".join(f"\n        {m.strip()}" for m in moved) +
-                     paint("\n        из-за раннего PATH в него попадает несуществующий /usr/ucb", "2"), None))
-    if edits or moved:
-        plan.append((f"бэкап файлов оболочки: {tilde(backup)}", write_rc))
+        for f, (old, new) in edits.items():
+            diff = difflib.unified_diff(old.splitlines(), new.splitlines(), tilde(f), tilde(f), n=0, lineterm="")
+            plan.append(("\n".join(diff), None))
+        if edits:
+            plan.append((f"Бэкап оболочки · {tilde(backup)}", write_rc))
+        for f, why in dead_programs(path):
+            if os.path.realpath(os.path.dirname(f)).startswith(HOME + os.sep) and os.path.islink(f) and not os.path.exists(f):
+                plan.append((f"{tilde(f)} — {why}", lambda f=f: os.path.islink(f) and not os.path.exists(f) and trash(f)))
 
-    for f, why in dead_programs(path):
-        plan.append((f"{tilde(f)} — {why}", lambda f=f: trash(f)))
+    if not plan:
+        print(f"{OK} Чистить нечего.")
+        return
+    for text, _ in plan:
+        print(f"  • {text}")
+    if "--packages" in args:
+        print("Homebrew удаляет пакеты напрямую. Остальные файлы переносятся в Корзину.")
+    if dry:
+        print("Предпросмотр. Ничего не изменено.")
+        return
+    if not confirm("Выполнить?", has_flag(args, "-y", "--yes")):
+        print("Отменено.")
+        return
+    failed = 0
+    for text, action in plan:
+        try:
+            if action and not action():
+                raise OSError("действие не выполнено")
+        except OSError as err:
+            failed += 1
+            print(f"{BAD} {text.splitlines()[0]} · {err}")
+    if failed:
+        sys.exit(f"Не выполнено действий · {failed}")
+    print(f"{OK} Готово. Для проверки открой новую вкладку терминала и выполни mnrh path status.")
+
+
+def package_actions(path):
+    plan = []
     if os.path.isfile("/usr/local/go/bin/go") and os.path.exists("/opt/homebrew/bin/go"):
         for f in ("/usr/local/go", "/etc/paths.d/go"):
             if os.path.exists(f):
                 plan.append((f"{f} — старый go, работает go из Homebrew", lambda f=f: trash(f)))
-    if macports_broken():
-        plan.append((f"MacPorts не работает на этой macOS: /opt/local ({human(du_bytes('/opt/local'))})", macports_remove))
-    elif os.path.isdir("/Applications/MacPorts") and not os.path.isdir("/opt/local"):
-        plan.append(("/Applications/MacPorts — остаток удалённого MacPorts", macports_remove))
     for v, name, home in spare_jdks(list_jdks()):
-        plan.append((f"{tilde(home)} — {name if v in name else name + ' ' + v}, для Java {v.split('.')[0]} выбирается другая JDK",
+        plan.append((f"{tilde(home)} — {name} {v}, система выбирает другую JDK",
                      lambda h=home: trash(h)))
     for old, why, used in old_brew():
         if not used:
@@ -683,28 +712,7 @@ def clean(path):
                          lambda o=old: brew_uninstall(o)))
     for d in brew_leftovers():
         plan.append((f"{d} — настройки уже удалённой формулы {os.path.basename(d)}", lambda d=d: trash(d)))
-    plan += spare_plan(path)
-
-    if not plan:
-        print(f"{OK} Чистить нечего.")
-        return
-    print(paint("Что будет сделано:", "1;34"))
-    for text, _ in plan:
-        print(f"  • {text}")
-    print(paint("\nВсё удаляемое — в Корзину, файлы оболочки — с бэкапом. Для системных папок спросит пароль.", "2"))
-    if has_flag(args, "-n", "--dry-run"):
-        print(paint("Это план (-n), ничего не менял.", "2"))
-        return
-    if not confirm("Выполнить?", has_flag(args, "-y", "--yes")):
-        print("Отменено.")
-        return
-    failed = 0
-    for text, action in plan:
-        if action and not action():
-            failed += 1
-            print(f"{BAD} не вышло: {text.splitlines()[0]}")
-    print(f"\n{OK} Готово." if not failed else f"\n{WARN} Готово, кроме {failed}.")
-    print(paint("Открой новую вкладку Терминала, чтобы PATH обновился. Проверить: mnrh path status", "2"))
+    return plan + spare_plan(path)
 
 
 def brew_uninstall(name):
@@ -716,8 +724,8 @@ def brew_uninstall(name):
 
 def macports_remove():
     for plist in glob.glob("/Library/LaunchDaemons/org.macports.*.plist"):
-        subprocess.run(["sudo", "launchctl", "bootout", "system", plist], capture_output=True)
-        trash(plist)
+        if subprocess.run(["sudo", "launchctl", "bootout", "system", plist]).returncode or not trash(plist):
+            return False
     ok = trash("/opt/local") if os.path.isdir("/opt/local") else True
     if os.path.isdir("/Applications/MacPorts"):
         ok = trash("/Applications/MacPorts") and ok
@@ -727,7 +735,7 @@ def macports_remove():
 path = login_path()
 if not path:
     sys.exit("Не получилось узнать PATH из zsh.")
-if "clean" in args:
+if args[:1] == ["clean"]:
     clean(path)
     sys.exit(0)
 check_path(path)

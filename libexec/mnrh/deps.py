@@ -78,7 +78,7 @@ def fetch(url):
     try:
         if time.time() - os.path.getmtime(path) < TTL:
             with open(path) as f:
-                return f.read() or None
+                return f.read()
     except OSError:
         pass
     try:
@@ -92,7 +92,7 @@ def fetch(url):
     if text is not None:
         with open(path, "w") as f:
             f.write(text)
-    return text or None
+    return text
 
 
 def metadata_urls(group, artifact, plugin=False):
@@ -105,13 +105,15 @@ def metadata_urls(group, artifact, plugin=False):
 
 
 def versions_of(group, artifact, plugin=False):
+    failed = False
     for url in metadata_urls(group, artifact, plugin):
         text = fetch(url)
+        failed |= text is None
         if text:
             found = re.findall(r"<version>([^<]+)</version>", text)
             if found:
                 return found, url.split("/maven2")[0].split("/m2")[0]
-    return [], None
+    return [], "unavailable" if failed else None
 
 
 def strip_comment(line):
@@ -233,12 +235,19 @@ def kind_name(kind):
 
 def check_one(key, current, targets):
     alias, group, artifact, plugin = targets[0]
-    found, repo = versions_of(group, artifact, plugin)
-    if not found:
-        return {"key": key, "current": current,
-                "error": tr(f"{group}:{artifact} нет в Google Maven, Maven Central и Plugin Portal (свой репозиторий?)",
-                            f"{group}:{artifact} is not in Google Maven, Maven Central or Plugin Portal (own repository?)"),
+    shared = None
+    for g, a, is_plugin in dict.fromkeys(t[1:] for t in targets):
+        versions, repo = versions_of(g, a, is_plugin)
+        if not versions:
+            error = (tr("сбой запроса метаданных", "metadata request failed") if repo == "unavailable"
+                     else tr("модуль не найден", "module not found"))
+            return {"key": key, "current": current, "error": f"{g}:{a} · {error}",
+                    "aliases": [t[0] for t in targets]}
+        shared = set(versions) if shared is None else shared.intersection(versions)
+    if not shared:
+        return {"key": key, "current": current, "error": tr("нет общей версии", "no common version"),
                 "aliases": [t[0] for t in targets]}
+    found = sorted(shared)
     cur_key = version_key(current)
     found = [v for v in found if flavor(v) == flavor(current)] or found
     stable = [v for v in found if is_stable(v)]
@@ -354,7 +363,8 @@ def report_text(query=None, cwd=None, include_pre=False):
     if not reports:
         return tr("Нет gradle/libs.versions.toml ни в одном из проектов.",
                   "None of the projects has gradle/libs.versions.toml."), False
-    return "\n\n".join(format_report(r, include_pre) for r in reports), False
+    return "\n\n".join(format_report(r, include_pre) for r in reports), any(
+        item.get("error") for report in reports for item in report["results"])
 
 
 def main(args):

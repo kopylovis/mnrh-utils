@@ -6,7 +6,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import BAD, OK, WARN, has_flag, paint, tilde
+from mnrhlib import agentmeister_path, result, BAD, OK, WARN, has_flag, paint, tilde
 import ntfy_alert
 
 args = sys.argv[1:]
@@ -18,6 +18,7 @@ def usage():
     print("mnrh alert <текст>               уведомление на телефон, в Tossling → Уведомления")
     print("   -t <заголовок>  -p <1–5>  --to <канал>  --click <ссылка>")
     print("mnrh alert run <команда…>        запустить команду и прислать итог: успех или ошибка, время, конец вывода")
+    print("mnrh alert run --private <команда…>   отправить только результат и длительность")
     print("mnrh alert test                  пробное уведомление")
     print("echo текст | mnrh alert          текст из pipe")
     print()
@@ -49,15 +50,17 @@ def send(text, title="", priority=3, topic=None, click=None, tags=None, markdown
 
 def status():
     target = ntfy_alert.endpoint()
-    if not target:
-        print(f"{WARN} Tossling не настроен — уведомлениям некуда уходить: tossling setup")
-        return 1
-    print(f"{OK} уведомления уходят на {target[0]}, канал по умолчанию «{ntfy_alert.DEFAULT_TOPIC}»")
-    mode = ntfy_alert.phone_mode()
-    claude = {"off": "выключены (agentmeister notify phone away — включить)",
-              "away": "когда ты не за Mac", "always": "всегда"}[mode]
-    print(f"  Claude Code в канал «{ntfy_alert.CLAUDE_TOPIC}»: {claude}")
-    return 0
+    if target:
+        print(f"{OK} Tossling · {target[0]} · канал «{ntfy_alert.DEFAULT_TOPIC}»")
+    else:
+        print(f"{WARN} Tossling не настроен · tossling setup")
+    tool = agentmeister_path()
+    if tool:
+        status = result([tool, "notify", "tossling"], timeout=15)
+        print("Agentmeister · " + (status.stdout.strip() if not status.returncode else "статус недоступен"))
+        if status.returncode:
+            return 1
+    return 0 if target else 1
 
 
 def duration(seconds):
@@ -69,7 +72,7 @@ def duration(seconds):
     return f"{seconds // 3600} ч {seconds % 3600 // 60} мин"
 
 
-def run_command(command, topic):
+def run_command(command, topic, private=False):
     if not command:
         print("Нужна команда: mnrh alert run ./gradlew assembleRelease", file=sys.stderr)
         return 2
@@ -92,6 +95,8 @@ def run_command(command, topic):
         proc.terminate()
         proc.wait()
         return 130
+    finally:
+        proc.stdout.close()
     took = duration(time.time() - started)
     where = tilde(os.getcwd())
     short = shown if len(shown) <= 60 else shown[:57] + "…"
@@ -103,23 +108,32 @@ def run_command(command, topic):
     body = f"{where} · {took}" + ("" if code == 0 else f" · код {code}")
     if lines:
         body += "\n\n```\n" + lines[-1500:] + "\n```"
+    if private:
+        title = "Команда завершена" if code == 0 else "Ошибка команды"
+        body = f"Код {code} · {took}"
     send(body, title=title, priority=priority, topic=topic, tags=tags, markdown=True)
     return code
 
 
 def main():
-    if has_flag(args, "-h", "--help"):
+    if args[:1] != ["run"] and has_flag(args, "-h", "--help"):
         usage()
         return 0
     rest = list(args)
     if rest and rest[0] == "run":
         topic = None
         command = rest[1:]
-        if command[:1] == ["--to"] and len(command) > 1:
-            topic, command = command[1], command[2:]
+        private = False
+        while command and command[0] in ("--to", "--private"):
+            if command.pop(0) == "--private":
+                private = True
+            elif command:
+                topic = command.pop(0)
+            else:
+                return 2
         if command[:1] == ["--"]:
             command = command[1:]
-        return run_command(command, topic)
+        return run_command(command, topic, private)
     if rest == ["status"] or (not rest and sys.stdin.isatty()):
         return status()
     if rest == ["test"]:

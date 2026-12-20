@@ -4,11 +4,10 @@ import subprocess
 import urllib.error
 import urllib.request
 
-from mnrhlib import HOME, read_config, tossling_path
+from mnrhlib import HOME, tossling_path
 
 LEGACY_CONFIGS = (os.path.join(HOME, ".config", "tossling", "config.json"), os.path.join(HOME, ".config", "tossy", "config.json"), os.path.join(HOME, ".config", "mnrh", "clip.json"))
 DEFAULT_TOPIC = "mac"
-CLAUDE_TOPIC = "claude"
 
 
 class AlertError(Exception):
@@ -36,15 +35,6 @@ def endpoint():
     conf = tossling_config()
     server, token = conf.get("server", "").rstrip("/"), conf.get("token", "")
     return (server, token) if server and token else None
-
-
-def configured():
-    return endpoint() is not None
-
-
-def phone_mode():
-    value = read_config().get("notify_phone", "off")
-    return value if value in ("away", "always") else "off"
 
 
 def publish(topic, message, title="", priority=3, tags=None, click=None, markdown=False):

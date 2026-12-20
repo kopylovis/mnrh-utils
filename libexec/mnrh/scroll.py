@@ -198,7 +198,9 @@ def restart():
     if not agent.installed():
         sys.exit("mnrh scroll не включён: mnrh scroll on")
     s = agent.restart()
-    print(f"{OK} Помощник перезапущен." if s else f"{BAD} Помощник не поднялся. Лог: {LOG.replace(HOME, '~', 1)}")
+    if not s:
+        sys.exit(f"{BAD} Перезапуск не подтверждён. Лог · {LOG.replace(HOME, '~', 1)}")
+    print(f"{OK} Помощник перезапущен.")
 
 
 def test():

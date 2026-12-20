@@ -13,7 +13,7 @@ from mnrhlib import (HOME, PS_BLOCKED, PS_BLOCKED_HINT, adb_path, bundle_info, c
                      parse_env, projects, ps_allowed, tilde)
 
 args = sys.argv[1:]
-if has_flag(args, "-h", "--help") or (args and args[0].isalpha() and args[0] not in ("clean", "status", "watch", "tune")):
+if has_flag(args, "-h", "--help") or (args and args[0].isalpha() and args[0] not in ("audit", "clean", "status", "watch", "tune")):
     print("mnrh ram                 меню с действиями (без терминала — то же, что status)")
     print("mnrh ram status          кто ест оперативную память, сгруппировано по приложениям")
     print("mnrh ram -p              то же по отдельным процессам")
@@ -22,17 +22,12 @@ if has_flag(args, "-h", "--help") or (args and args[0].isalpha() and args[0] not
     print("                         (по умолчанию 5), Ctrl+C выход и итог")
     print("mnrh ram tune            сколько памяти разрешено демонам Gradle и Kotlin в проектах и как долго они живут")
     print("mnrh ram tune --apply    записать в ~/.gradle/gradle.properties выход демона через 30 минут простоя")
-    print("mnrh ram clean           отметить галочками, что остановить: демоны Gradle и Kotlin, каждый iOS-симулятор")
-    print("                         и эмулятор Android отдельной строкой; потом показать, сколько вернулось")
-    print("mnrh ram clean -y        без меню: демоны и симуляторы (без терминала -y обязателен)")
-    print("                         Демоны Gradle версий, которых нет в проектах, отмечены всегда")
-    print("                         Сироты: node, MCP-серверы, vite, LSP и скрипты, чья программа уже закрыта")
-    print("                         Сессии Claude Code и Codex, которые давно молчат, показаны без отметки")
-    print("  --daemons, --gradle, --kotlin, --sim, --orphans  только это; --emulator ещё эмулятор Android,")
-    print("  --sessions ещё простаивающие сессии Claude Code и Codex")
-    print("  -f                     снять и занятые сборкой демоны")
-    print("  --apps                 ещё тяжелые фоновые приложения (от 1 ГБ): им уходит обычная команда «Закрыть»,")
-    print("                         несохраненное приложение спросит само")
+    print("mnrh ram audit           процессы разработки, MCP, сжатая память и кандидаты без остановки")
+    print("mnrh ram clean           выбрать процессы, проверить объём и подтвердить остановку")
+    print("mnrh ram clean -y        без меню, по умолчанию только простаивающие демоны Gradle и Kotlin")
+    print("  --daemons, --gradle, --kotlin, --sim, --emulator, --apps, --sessions, --orphans, --tools, --browsers")
+    print("  Флаги ограничивают список указанными категориями. Несколько флагов можно объединить.")
+    print("  -f                     включить занятые демоны, если нет Gradle Wrapper, Worker или клиента")
     sys.exit(0)
 limit = 15
 interval = 5.0
@@ -53,15 +48,15 @@ NO_PROCESSES = "Список процессов прочитать не удал
 
 def no_processes():
     return PS_BLOCKED if not ps_allowed() else NO_PROCESSES
+
+
 UNITS = {"B": 1 / 1048576, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576}
 BUSY_CPU = 5.0
-DEFAULT_KEYS = {"gradle", "gradle-stale", "kotlin", "sim", "orphan"}
-ADDED_ONLY = {"emulator", "session", "app"}  # эти флаги добавляют к отмеченному по умолчанию, а не заменяют его
 
 
 def run(cmd, timeout=30):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=parse_env()).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=parse_env()).stdout
     except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError):
         return ""
 
@@ -77,56 +72,108 @@ def fmt(mb):
     return f"{mb / 1024:5.2f} ГБ" if mb >= 1024 else f"{mb:5.0f} МБ"
 
 
-def classify(cmd):
-    """(подпись, вид): вид daemon, sim, emulator, app или None."""
-    if "GradleDaemon" in cmd:
-        return "Gradle-демоны", "daemon"
-    if "KotlinCompileDaemon" in cmd or "kotlin-daemon" in cmd:
-        return "Kotlin-демоны", "daemon"
-    if "GradleWorkerMain" in cmd:
-        return "Gradle worker", "daemon"
-    if "GradleWrapperMain" in cmd:
-        return "Gradle wrapper", "daemon"
-    if "/CoreSimulator/" in cmd or "CoreSimulator.framework" in cmd:
+BUILD_TOOLS = {"xcodebuild", "swift", "swift-build", "swift-driver", "swift-frontend", "swiftc", "clang",
+               "clang++", "ld", "sourcekit-lsp", "SourceKitService", "sourcekitd", "XCBBuildService",
+               "UnityShaderCompiler", "bee_backend", "UnityPackageManager", "Unity.Licensing.Client"}
+ORPHAN_BUILD_TOOLS = BUILD_TOOLS - {"swift", "xcodebuild", "Unity.Licensing.Client"}
+SERVICES = {"app-server", "app-server-daemon", "mcp-server", "exec", "exec-server", "serve", "daemon",
+            "resume-server", "watch", "review", "remote-control"}
+SESSIONS = ("Claude Code (CLI)", "Codex (CLI)")
+
+
+def classify(cmd, exe=""):
+    java = re.match(r"^(/.*?/bin/java)(?:\s|$)", cmd) if not exe else None
+    first = exe or (java[1] if java else cmd.partition(" ")[0])
+    base = os.path.basename(first)
+    if base.lower().startswith("python"):
+        service = re.search(r"/(?:libexec/(?:agentmeister|claudemeister)/lib/(proxy|host_run)"
+                            r"|(?:agentmeister|claudemeister)[^/]*/remote/relay/(relay))\.py(?:\s|$)", cmd)
+        if service:
+            return "Agentmeister · " + (service[1] or service[2]), "service"
+    if base == "java":
+        for main, label, kind in (("GradleWrapperMain", "Gradle wrapper", "build"),
+                                  ("GradleWorkerMain", "Gradle worker", "build"),
+                                  ("GradleMain", "Gradle client", "build"),
+                                  ("GradleDaemon", "Gradle-демоны", "daemon"),
+                                  ("KotlinCompileDaemon", "Kotlin-демоны", "daemon")):
+            if re.search(r"(?:\s|[.])" + main + r"(?:\s|$)", cmd):
+                return label, kind
+        return "Java (прочее)", None
+    if "/CoreSimulator/" in first or "CoreSimulator.framework" in first:
         return "iOS-симулятор", "sim"
-    first = cmd.split(" ")[0]
-    base = first.rsplit("/", 1)[-1]
     if base.startswith("qemu-system-") or "/emulator/crashpad_handler" in first:
         return "Android-эмулятор", "emulator"
-    app = re.search(r"/([^/]+)\.app/", cmd)
+    if base in BUILD_TOOLS:
+        return base, "build"
+    if (base == "codex" or base.startswith("codex-") or "/claude/versions/" in first or base == "claude"
+            or (base == "node" and "@openai/codex/" in cmd)):
+        codex = base.startswith("codex") or base == "node"
+        if (base.startswith("codex-") or "/app-server-daemon/" in first or SERVICES.intersection(cmd.split()[1:])
+                or re.search(r"(?:^|\s)(?:--print|-p|mcp serve|--sdk-url)(?:\s|$)", cmd)):
+            return ("Codex" if codex else "Claude") + " · служебные процессы", "service"
+        return SESSIONS[int(codex)], "session"
+    if (re.search(r"(?:^|[/\s@._-])mcp(?:$|[/\s@._-])", cmd, re.I)
+            and (base.lower().startswith(("python", "node", "npx", "uv", "bun")) or "mcp" in base.lower())):
+        return "MCP", "mcp"
+    if (re.search(r"chrome|chromium|firefox|headless_shell", base, re.I)
+            and re.search(r"ms-playwright|puppeteer|--remote-debugging-pipe|--headless\b", cmd, re.I)):
+        return "Браузер автоматизации", "browser"
+    if "/Contents/Developer/" in first:
+        return base, None
+    app = re.search(r"/([^/]+)\.app/", first)
     if app:
-        return app.group(1), "app"
-    if base == "claude" or "/claude/versions/" in first:
-        return "Claude Code (CLI)", None
-    if "@openai/codex" in cmd or re.match(r"codex(-[\w-]+)?$", base):
-        return "Codex (CLI)", None
-    if base == "java":
-        return "Java (прочее)", None
+        return app[1], "app"
     return base or "неизвестно", None
 
 
-def collect():
-    commands, cpu = {}, {}
-    info = {}
-    for line in run(["ps", "-axo", "pid=,ppid=,uid=,pcpu=,etime=,command="]).splitlines():
-        parts = line.strip().split(None, 5)
-        if len(parts) == 6:
-            commands[parts[0]] = parts[5]
-            cpu[parts[0]] = float(parts[3])
-            info[parts[0]] = {"ppid": parts[1], "uid": int(parts[2]), "age": seconds(parts[4])}
-    rows, started = [], False
-    for line in run(["top", "-l", "1", "-stats", "pid,mem,cmprs"]).splitlines():
-        if line.startswith("PID"):
-            started = True
+def process_table():
+    out = run(["ps", "-ww", "-axo", "pid=,ppid=,uid=,pcpu=,etime=,lstart=,time=,tty=,command="])
+    table = {}
+    for line in out.splitlines():
+        p = line.split(None, 12)
+        if len(p) != 13:
             continue
+        try:
+            clock = p[10].split(":")
+            ticks = sum(float(x) * 60 ** i for i, x in enumerate(reversed(clock)))
+            table[p[0]] = dict(pid=p[0], ppid=p[1], uid=int(p[2]), cpu=float(p[3]), age=seconds(p[4]),
+                               start=" ".join(p[5:10]), ticks=ticks, tty=p[11], cmd=p[12])
+        except ValueError:
+            continue
+    return table
+
+
+def identity(r):
+    return r["uid"], r["start"], r["cmd"]
+
+
+def collect(sample=False):
+    first = process_table()
+    began = time.monotonic()
+    stats = run(["top", "-l", "1", "-stats", "pid,mem,cmprs"])
+    if sample:
+        time.sleep(max(0, 0.8 - (time.monotonic() - began)))
+    table = process_table() if sample else first
+    duration = max(time.monotonic() - began, 0.01)
+    names = dict(pair for line in run(["ps", "-ww", "-axo", "pid=,comm="]).splitlines()
+                 for pair in [line.split(None, 1)] if len(pair) == 2)
+    if not table or not names or not first:
+        return []
+    rows = []
+    for line in stats.splitlines():
         cols = line.split()
-        if not started or len(cols) < 3:
+        if len(cols) < 3 or cols[0] not in table:
             continue
         pid = cols[0]
-        label, kind = classify(commands.get(pid, ""))
-        extra = info.get(pid, {"ppid": "", "uid": -1, "age": 0})
-        rows.append({"pid": pid, "mem": to_mb(cols[1]), "cmprs": to_mb(cols[2]), "label": label,
-                     "kind": kind, "cpu": cpu.get(pid, 0.0), "cmd": commands.get(pid, ""), **extra})
+        r = table[pid]
+        old = first.get(pid)
+        r["stable"] = bool(old and pid in names and identity(old) == identity(r) and old["ppid"] == r["ppid"])
+        if sample and r["stable"]:
+            r["cpu"] = max(old["cpu"], r["cpu"], 100 * (r["ticks"] - old["ticks"]) / duration)
+        r["exe"] = names.get(pid, "")
+        r["label"], r["kind"] = classify(r["cmd"], r["exe"])
+        r.update(mem=to_mb(cols[1]), cmprs=to_mb(cols[2]))
+        rows.append(r)
     return rows
 
 
@@ -158,40 +205,23 @@ def descendants(rows, roots):
 DEVICE_DIR = re.compile(r"/CoreSimulator/Devices/([0-9A-F-]{36})/")
 
 
-def owned_mb(rows, roots):
-    """{хозяин: МБ}: корневые процессы {pid: хозяин} вместе со всеми потомками."""
-    owner = descendants(rows, roots)
-    mb = defaultdict(float)
-    for r in rows:
-        if r["pid"] in owner:
-            mb[owner[r["pid"]]] += r["mem"]
-    return mb
-
-
-def simulator_mb(rows):
-    """{udid: МБ}: процессы, в чьей команде папка устройства, и их потомки (их запускает launchd_sim)."""
-    return owned_mb(rows, {r["pid"]: m.group(1) for r in rows for m in [DEVICE_DIR.search(r["cmd"])] if m})
-
-
-def emulator_mb(rows):
-    """{имя AVD: МБ} по процессам qemu с -avd и их потомкам."""
-    return owned_mb(rows, {r["pid"]: m.group(1) for r in rows if r["kind"] == "emulator"
-                           for m in [re.search(r"(?:^|\s)-avd\s+(\S+)", r["cmd"])] if m})
-
-
 PRESSURE = {"1": "норма", "2": "повышенное", "4": "критическое"}
 
 
 def memory_state():
     vm = run(["vm_stat"])
-    page = int(re.search(r"page size of (\d+)", vm).group(1))
+    match = re.search(r"page size of (\d+)", vm)
+    capacity = run(["sysctl", "-n", "hw.memsize"]).strip()
+    if not match or not capacity.isdigit():
+        sys.exit("Не удалось измерить память через vm_stat и sysctl.")
+    page = int(match[1])
 
     def pages(name):
         m = re.search(r"^" + re.escape(name) + r":\s+(\d+)", vm, re.M)
         return int(m.group(1)) if m else 0
 
     gb = 1073741824
-    total = int(run(["sysctl", "-n", "hw.memsize"])) / gb
+    total = int(capacity) / gb
     wired = pages("Pages wired down") * page / gb
     compressed = pages("Pages occupied by compressor") * page / gb
     app = (pages("Anonymous pages") - pages("Pages purgeable")) * page / gb
@@ -199,16 +229,10 @@ def memory_state():
     stored = pages("Pages stored in compressor")
     occupied = pages("Pages occupied by compressor")
     level = run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip()
-    return {"total": total, "wired": wired, "compressed": compressed, "app": app,
+    return {"total": total, "active": pages("Pages active") * page / gb, "wired": wired, "compressed": compressed, "app": app,
             "pressure": PRESSURE.get(level, "неизвестно"),
             "used": app + wired + compressed, "swap": float(swap.group(1)) / 1024 if swap else 0,
             "ratio": stored / occupied if occupied else 0}
-
-
-def mark(kind, sims_booted):
-    if kind in ("daemon", "emulator") or (kind == "sim" and sims_booted):
-        return f"   <- {CLEAN_HINT}"
-    return ""
 
 
 def grouped(rows):
@@ -224,7 +248,7 @@ def grouped(rows):
 
 
 def header(s):
-    return (f"Давление памяти: {s['pressure']}. Занято {s['used']:.1f} из {s['total']:.0f} ГБ · приложения {s['app']:.1f}"
+    return (f"Давление памяти: {s['pressure']}. Занято {s['used']:.1f} из {s['total']:.0f} ГБ · приложения {s['app']:.1f} · активные страницы {s['active']:.1f}"
             f" · wired {s['wired']:.1f} · сжато {s['compressed']:.1f} · свободно {max(s['total'] - s['used'], 0):.1f}"
             f" · swap {s['swap']:.1f}")
 
@@ -274,7 +298,6 @@ def watch():
 def show():
     rows = collect()
     s = memory_state()
-    sims_booted = bool(booted_simulators())
     print(header(s))
     if s["pressure"] in ("повышенное", "критическое"):
         print("macOS уже не хватает памяти, она сжимает страницы и уводит их в swap. Освободить: " + CLEAN_HINT)
@@ -288,139 +311,57 @@ def show():
         rows.sort(key=lambda r: r["mem"], reverse=True)
         print(f"{'ПАМЯТЬ':>9}  {'СЖАТО':>9}  {'PID':>6}  ПРОЦЕСС")
         for r in rows[:limit]:
-            print(f"{fmt(r['mem']):>9}  {fmt(r['cmprs']):>9}  {r['pid']:>6}  {r['label']}{mark(r['kind'], sims_booted)}")
+            print(f"{fmt(r['mem']):>9}  {fmt(r['cmprs']):>9}  {r['pid']:>6}  {r['label']}")
     else:
         ordered = sorted(grouped(rows).items(), key=lambda kv: kv[1][0], reverse=True)
         print(f"{'ПАМЯТЬ':>9}  {'СЖАТО':>9}  {'ПРОЦ':>4}  ПРИЛОЖЕНИЕ")
         for label, (mem, cmprs, count, kind) in ordered[:limit]:
-            print(f"{fmt(mem):>9}  {fmt(cmprs):>9}  {count:>4}  {label}{mark(kind, sims_booted)}")
+            print(f"{fmt(mem):>9}  {fmt(cmprs):>9}  {count:>4}  {label}")
 
     print()
     print("ПАМЯТЬ — полный объём процесса, сжатая часть в нём учтена в несжатом размере.")
     if s["ratio"]:
         print(f"Сейчас macOS сжимает в {s['ratio']:.1f} раза, поэтому сумма колонки больше, чем «Занято».")
     print("В Stats всё сжатое — одна полоса Compressed без разбивки по процессам.")
-    daemon_mb = sum(r["mem"] for r in rows if r["kind"] == "daemon")
-    sim_mb = sum(r["mem"] for r in rows if r["kind"] == "sim") if sims_booted else 0
-    held = []
-    if daemon_mb >= 512:
-        held.append(f"демоны сборки {fmt(daemon_mb).strip()}")
-    if sim_mb >= 512:
-        held.append(f"iOS-симуляторы {fmt(sim_mb).strip()}")
-    orphan_mb = sum(r["mem"] for r, _, dev in orphans(rows) if dev)
-    if orphan_mb >= 256:
-        held.append(f"процессы-сироты {fmt(orphan_mb).strip()}")
-    if held:
-        print(f"\nМожно вернуть: {', '.join(held)}. Освободить: {CLEAN_HINT}")
+    if any(r["kind"] in ("build", "daemon", "browser", "mcp", "session", "sim", "emulator") for r in rows):
+        print("\nПодробности и кандидаты на остановку · mnrh ram audit")
 
 
-def booted_simulators():
-    """[(udid, имя, «iOS 27.0»)] запущенных симуляторов."""
-    data = json.loads(run(["xcrun", "simctl", "list", "devices", "booted", "-j"]) or "{}")
-    return [(d["udid"], d["name"], rt.split(".")[-1].replace("-", " ", 1).replace("-", "."))
-            for rt, lst in data.get("devices", {}).items() for d in lst if d.get("state") == "Booted"]
-
-
-def running_emulators(adb):
-    if not adb:
-        return []
-    return [line.split()[0] for line in run([adb, "devices"]).splitlines()
-            if line.startswith("emulator-") and line.split()[-1] == "device"]
-
-
-def alive(pid):
+def simulator_list():
     try:
-        os.kill(int(pid), 0)
-        return True
-    except (ProcessLookupError, PermissionError):
-        return False
+        data = json.loads(run(["xcrun", "simctl", "list", "devices", "-j"]))
+        return {d["udid"]: (d["state"], d["name"], rt.split(".")[-1].replace("-", " ", 1).replace("-", "."))
+                for rt, lst in data["devices"].items() for d in lst}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
-def stop_daemons(pids):
-    for pid in pids:
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    for _ in range(10):
-        if not any(alive(p) for p in pids):
-            return
-        time.sleep(1)
-    for pid in [p for p in pids if alive(p)]:
-        try:
-            os.kill(int(pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+def emulator_list(adb):
+    if not adb or not run(["pgrep", "-x", "adb"]).strip():
+        return None
+    data = run([adb, "devices"])
+    if "List of devices attached" not in data:
+        return None
+    return {p[0]: p[1] for line in data.splitlines() for p in [line.split()]
+            if len(p) >= 2 and p[0].startswith("emulator-")}
 
 
 def avd_name(adb, serial):
     lines = run([adb, "-s", serial, "emu", "avd", "name"], timeout=10).splitlines()
-    return lines[0].strip() if lines and lines[0].strip() else serial
+    return lines[0].strip() if lines and lines[-1].strip() == "OK" else None
 
 
-SYSTEM_PREFIXES = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/Library/Apple/",
-                   "/Library/Developer/", "/Applications/Xcode")
-DEV_TOOLS = (("mcp", "MCP-серверы"), ("vite", "vite"), ("metro", "metro"), ("webpack", "webpack"),
-             ("next-server", "next dev"), ("next dev", "next dev"), ("esbuild", "esbuild"), ("tsserver", "tsserver"),
-             ("typescript-language-server", "TypeScript LSP"), ("eslint_d", "eslint_d"), ("kotlin-lsp", "kotlin-lsp"),
-             ("sourcekit-lsp", "sourcekit-lsp"), ("gopls", "gopls"), ("rust-analyzer", "rust-analyzer"),
-             ("jdtls", "jdtls"), ("node_modules/.bin/", None))
-INTERPRETERS = re.compile(r"^(node|bun|deno|python[\d.]*|ruby|java)$")
-
-
-def launchd_jobs():
-    """PID процессов, которые запустил и держит launchd: у них PPID 1 законно."""
-    return {line.split()[0] for line in run(["launchctl", "list"]).splitlines()[1:] if line.split()[:1] != ["-"]}
-
-
-def orphan_tool(cmd):
-    """(название, явный dev-инструмент) или None, если на инструмент разработки не похоже."""
-    low = cmd.lower()
-    for needle, name in DEV_TOOLS:
-        if needle in low:
-            if name is None:
-                name = low.split("node_modules/.bin/", 1)[1].split()[0].split("/")[0]
-            return name, True
-    words = cmd.split()
-    base = words[0].rsplit("/", 1)[-1]
-    if INTERPRETERS.match(base):
-        script = next((w.rsplit("/", 1)[-1] for w in words[1:] if not w.startswith("-")), "")
-        return f"{base} {script}".strip(), False
+def front_pid():
+    asn = run(["lsappinfo", "front"], timeout=5).strip()
+    if asn:
+        out = run(["lsappinfo", "info", "-only", "pid", asn], timeout=5)
+        match = re.search(r'\bpid"?\s*=\s*(\d+)\b', out)
+        if match:
+            return match[1]
     return None
 
 
-def orphans(rows):
-    """Процессы пользователя, чей родитель умер (PPID 1), не из launchd и похожие на инструменты разработки.
-    Если launchctl ничего не ответил, сервисы launchd от сирот не отличить, и отмеченных по умолчанию нет."""
-    jobs = launchd_jobs()
-    known = bool(jobs)
-    found = []
-    for r in rows:
-        if r["ppid"] != "1" or r["uid"] != os.getuid() or r["kind"] is not None or r["pid"] in jobs \
-                or r["label"] in SESSIONS or r["cmd"].startswith(SYSTEM_PREFIXES):
-            continue
-        tool = orphan_tool(r["cmd"])
-        if tool:
-            found.append((r, tool[0], known and tool[1] and r["cpu"] <= BUSY_CPU))
-    return found
-
-
-IDES = {"Android Studio", "IntelliJ IDEA", "IntelliJ IDEA CE", "IntelliJ IDEA Ultimate", "Fleet"}
-
-
-def gradle_version(cmd):
-    """Версия Gradle по команде демона: GradleDaemon 9.9.1 в конце или gradle-9.9.1 в classpath."""
-    m = re.search(r"GradleDaemon (\d+\.\d+(?:\.\d+)?)", cmd) or re.search(r"gradle-(\d+\.\d+(?:\.\d+)?)-", cmd)
-    return m.group(1) if m else None
-
-
-SESSIONS = ("Claude Code (CLI)", "Codex (CLI)")
-CLAUDE_SESSIONS = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
-IDLE_SESSION = 30 * 60
-
-
 def ancestors(rows, pid):
-    """PID процесса и всех его родителей: свою сессию не предлагаем закрыть."""
     parent = {r["pid"]: r["ppid"] for r in rows}
     chain = set()
     while pid and pid not in chain and pid != "1":
@@ -429,271 +370,439 @@ def ancestors(rows, pid):
     return chain
 
 
-def idle_sessions(rows):
-    """[(строка ps, подпись, сколько секунд молчит)] сессий Claude Code и Codex, которые давно простаивают.
-    У Claude Code статус и время его смены лежат в ~/.claude/sessions/<pid>.json; у Codex их нет,
-    там простой это CPU около нуля и больше часа работы."""
-    mine = ancestors(rows, str(os.getpid()))
-    tops = {r["pid"] for r in rows if r["label"] in SESSIONS}
-    found = []
-    now = time.time()
-    for r in rows:
-        if r["label"] not in SESSIONS or r["pid"] in mine or r["ppid"] in tops or r["uid"] != os.getuid():
-            continue
-        try:
-            with open(os.path.join(CLAUDE_SESSIONS, r["pid"] + ".json")) as f:
-                info = json.load(f)
-        except (OSError, ValueError):
-            info = None
-        if info and info.get("pid") == int(r["pid"]):
-            quiet = now - info.get("statusUpdatedAt", now * 1000) / 1000
-            if info.get("status") != "idle" or quiet < IDLE_SESSION:
-                continue
-            where = info.get("name") or info.get("cwd", "").replace(os.path.expanduser("~"), "~", 1)
-            found.append((r, f"Claude Code {where}".strip(), quiet))
-        elif r["cpu"] < 1 and r["age"] >= 2 * IDLE_SESSION:
-            name = "Claude Code" if r["label"].startswith("Claude") else "Codex"
-            found.append((r, f"{name}, PID {r['pid']}", None))
-    return found
+def launchd_jobs():
+    return {line.split()[0] for line in run(["launchctl", "list"]).splitlines()
+            if line.split() and line.split()[0].isdigit()}
 
 
-HEAVY_APP = 1024
+def gradle_version(cmd):
+    match = re.search(r"GradleDaemon (\d+\.\d+(?:\.\d+)?)", cmd)
+    return match[1] if match else None
+
+
+CLAUDE_SESSIONS = os.path.join(HOME, ".claude", "sessions")
 KEEP_APPS = ("/System/", "/Library/Developer/", "/Applications/Xcode.app/Contents/Developer/")
+IDES = {"Android Studio", "IntelliJ IDEA", "IntelliJ IDEA CE", "IntelliJ IDEA Ultimate", "Fleet"}
+ORPHAN_TOOLS = re.compile(r"(?:^|[/\s])(?:vite|metro|webpack|next-server|esbuild|tsserver|eslint_d|"
+                          r"kotlin-lsp|gopls|rust-analyzer|typescript-language-server)(?:[.\s/]|$)")
+INTERPRETERS = re.compile(r"(?:node|bun|deno|python[\d.]*|ruby|java)", re.I)
 
 
-def front_pid():
-    asn = run(["lsappinfo", "front"], timeout=5).strip()
-    m = re.search(r'"pid"=(\d+)', run(["lsappinfo", "info", "-only", "pid", asn], timeout=5)) if asn else None
-    return m.group(1) if m else None
+def idle_session(row):
+    if row["tty"] == "??" or row["cpu"] >= 1 or row["ppid"] == "1":
+        return None
+    if row["label"] == SESSIONS[0]:
+        try:
+            with open(os.path.join(CLAUDE_SESSIONS, row["pid"] + ".json")) as f:
+                info = json.load(f)
+            quiet = time.time() - info["statusUpdatedAt"] / 1000
+            if (info["pid"] == int(row["pid"]) and info["status"] == "idle"
+                    and 1800 <= quiet <= row["age"] + 2):
+                return f"статус idle {int(quiet // 60)} мин"
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+    elif row["age"] >= 3600:
+        return f"работает {row['age'] // 60} мин, низкая нагрузка, проверь сессию"
+    return None
 
 
-def heavy_apps(rows):
-    """[(путь .app, bundle id, имя, МБ, pids)] приложений от HEAVY_APP, кроме активного, системных
-    и того, в чьем окне запущен mnrh (терминал)."""
-    mine = ancestors(rows, str(os.getpid()))
-    front = front_pid()
-    apps = {}
+def family(rows, roots):
+    owners = descendants(rows, roots)
+    result = defaultdict(list)
+    for row in rows:
+        if row["pid"] in owners:
+            result[owners[row["pid"]]].append(row)
+    return result
+
+
+def members(rows):
+    return {r["pid"]: (r["mem"], r["cmprs"]) for r in rows}
+
+
+def totals(targets):
+    counted = {}
+    for t in targets:
+        counted.update(t["members"])
+    return len(counted), sum(m for m, _ in counted.values()), sum(c for _, c in counted.values())
+
+
+def target(key, label, rows, note, **kwargs):
+    return dict(key=key, label=label, members=members(rows), note=note,
+                mb=sum(r["mem"] for r in rows), **kwargs)
+
+
+def process_target(key, row, note, rows=None):
+    pid = row["pid"]
+    label = row["label"]
+    if key in ("script", "orphan"):
+        script = re.search(r"(?:^|[\s/])([\w.-]+\.(?:py|js|mjs|rb))(?:\s|$)", row["cmd"])
+        if script:
+            label += " · " + script[1][:60]
+    return target(key, f"{label} · PID {pid}", rows or [row], note,
+                  id=f"{key}:{pid}", pid=pid, identity=identity(row))
+
+
+def app_targets(rows, protected, front):
+    if not front or not any(r["pid"] == front for r in rows):
+        return []
+    apps = defaultdict(list)
     for r in rows:
-        m = re.match(r"(.*?/[^/]+\.app)/", r["cmd"])
-        if r["kind"] != "app" or not m or r["uid"] != os.getuid():
+        match = re.match(r"(.*?/[^/]+\.app)/", r["exe"])
+        if r["kind"] == "app" and match and r["uid"] == os.getuid() and not match[1].startswith(KEEP_APPS):
+            apps[match[1]].append(r)
+    result = []
+    identifiers = {path: bundle_info(path) for path in apps}
+    all_bids = [bid for bid, _ in identifiers.values()]
+    for path, group in apps.items():
+        name = os.path.basename(path)[:-4]
+        if name not in ("Unity", "Unity Hub", "Xcode") and sum(r["mem"] for r in group) < 1024:
             continue
-        a = apps.setdefault(m.group(1), {"mb": 0.0, "pids": [], "skip": m.group(1).startswith(KEEP_APPS)})
-        a["mb"] += r["mem"]
-        a["pids"].append(r["pid"])
-        a["skip"] |= r["pid"] in mine or r["pid"] == front
-    found = []
-    for path, a in apps.items():
-        if a["skip"] or a["mb"] < HEAVY_APP:
+        if any(r["pid"] in protected for r in group):
             continue
-        bid, name = bundle_info(path)
-        if bid:
-            found.append((path, bid, name, a["mb"], a["pids"]))
-    return sorted(found, key=lambda x: -x[3])
+        mains = [r for r in group if r["exe"].startswith(path + "/Contents/MacOS/")]
+        if not mains or not all(r["stable"] for r in mains):
+            continue
+        tree = descendants(rows, {r["pid"]: True for r in mains})
+        if any(r["pid"] in tree and r["kind"] in ("build", "session", "service") for r in rows):
+            continue
+        bid, title = identifiers[path]
+        if not bid or all_bids.count(bid) > 1 or not re.fullmatch(r"[\w.-]+", bid):
+            continue
+        result.append(target("app", title, group, "обычное закрытие, проверь несохранённые документы",
+                             id="app:" + path, bundle=bid,
+                             mains={r["pid"]: identity(r) for r in mains}))
+    return result
 
 
-def quit_app(bid):
-    """Обычная команда «Закрыть», без ожидания ответа: если есть несохраненное, приложение спросит само."""
-    script = f'ignoring application responses\ntell application id "{bid}" to quit\nend ignoring'
-    run(["osascript", "-e", script], timeout=15)
+def device_targets(rows):
+    sims = family(rows, {r["pid"]: match[1] for r in rows for match in [DEVICE_DIR.search(r["cmd"])] if match})
+    for udid, (state, name, runtime) in (simulator_list() or {}).items():
+        if state != "Booted":
+            continue
+        yield target("sim", f"{name} ({runtime})", sims[udid], "выключить симулятор без сброса",
+                     id="sim:" + udid, udid=udid)
+    adb = adb_path()
+    emus = family(rows, {r["pid"]: m[1] for r in rows if r["kind"] == "emulator"
+                         for m in [re.search(r"(?:^|\s)-avd\s+(\S+)", r["cmd"])] if m})
+    for serial, state in (emulator_list(adb) or {}).items():
+        if state != "device":
+            continue
+        name = avd_name(adb, serial)
+        if name:
+            yield target("emulator", f"Android · {name} ({serial})", emus[name], "остановить эмулятор",
+                         id="emulator:" + serial + ":" + name, adb=adb, serial=serial, name=name)
 
 
 def find_targets(rows):
-    """Что можно остановить, по строке на пункт меню."""
-    daemons = [r for r in rows if r["kind"] == "daemon" and r["cmd"].split(" ")[0].rsplit("/", 1)[-1] == "java"]
-    targets = []
+    front = front_pid()
+    protected = ancestors(rows, str(os.getpid())) | ancestors(rows, front)
+    jobs = launchd_jobs()
+    owned = [r for r in rows if r["uid"] == os.getuid()]
     used = gradle_versions_in_use()
-    stale = [r for r in daemons if not r["label"].startswith("Kotlin") and used
-             and gradle_version(r["cmd"]) not in (None, *used)]
-    if stale:
-        versions = sorted({gradle_version(r["cmd"]) for r in stale}, key=lambda v: [int(n) for n in v.split(".")])
-        busy = sum(r["cpu"] > BUSY_CPU for r in stale)
-        targets.append({"key": "gradle-stale", "label": f"Gradle-демоны {', '.join(versions)}: {len(stale)}",
-                        "note": "этих версий нет ни в одном проекте" + (", но сборка идет" if busy else ""),
-                        "mb": sum(r["mem"] for r in stale), "pids": [r["pid"] for r in stale]})
-    gradle_alive = any(not r["label"].startswith("Kotlin") for r in daemons)
-    ide_alive = any(r["kind"] == "app" and r["label"] in IDES for r in rows)
-    for key, title in (("gradle", "Gradle-демоны"), ("kotlin", "Kotlin-демоны")):
-        own = [r for r in daemons if (r["label"].startswith("Kotlin")) == (key == "kotlin") and r not in stale]
-        lonely = key == "kotlin" and not gradle_alive and not ide_alive
-        idle = [r for r in own if r["cpu"] <= BUSY_CPU or lonely]
-        busy = [r for r in own if r not in idle]
-        for part, group, note in ((key, idle, "ни Gradle, ни IDE не запущены" if lonely else ""),
-                                  (key + "-busy", busy, "заняты сборкой, она упадёт")):
-            if group:
-                targets.append({"key": part, "label": f"{title}: {len(group)}", "note": note,
-                                "mb": sum(r["mem"] for r in group), "pids": [r["pid"] for r in group]})
-    sim_mb = simulator_mb(rows)
-    for udid, name, runtime in booted_simulators():
-        targets.append({"key": "sim", "id": "sim:" + udid, "label": f"iOS-симулятор {name} ({runtime})",
-                        "mb": sim_mb.get(udid, 0.0), "note": "данные и входы в аккаунты сохранятся", "udid": udid})
-    adb = adb_path()
-    emus = running_emulators(adb)
-    emu_mb = emulator_mb(rows)
-    for serial in emus:
-        name = avd_name(adb, serial)
-        mb = emu_mb.get(name, 0.0)
-        if not mb and len(emus) == 1:
-            mb = sum(r["mem"] for r in rows if r["kind"] == "emulator")
-        targets.append({"key": "emulator", "id": "emulator:" + serial, "label": f"Android-эмулятор {name}",
-                        "mb": mb, "note": "состояние сохранится в Quick Boot", "adb": adb, "serial": serial})
-    groups = {}
-    for r, name, dev in orphans(rows):
-        key = "orphan" if dev else "orphan-other"
-        g = groups.setdefault((key, name), {"key": key, "id": f"{key}:{name}", "mb": 0.0, "pids": [],
-                                            "note": "родитель закрыт, их никто не ждет" if dev
-                                            else "родитель закрыт; проверь, не твоя ли это фоновая задача"})
-        g["mb"] += r["mem"]
-        g["pids"].append(r["pid"])
-    sessions = idle_sessions(rows)
-    session_mb = owned_mb(rows, {r["pid"]: r["pid"] for r, _, _ in sessions})
-    for r, label, quiet in sessions:
-        note = (f"молчит {int(quiet // 3600)} ч" if quiet >= 3600 else f"молчит {int(quiet // 60)} мин") if quiet \
-            else f"CPU около нуля, работает {r['age'] // 3600} ч"
-        targets.append({"key": "session", "id": "session:" + r["pid"], "label": f"сессия {label}",
-                        "mb": session_mb.get(r["pid"], r["mem"]),
-                        "note": note + ("; вернуться: claude --resume" if label.startswith("Claude") else
-                                        "; вернуться: codex resume"),
-                        "term": [r["pid"]]})
-    for g in sorted(groups.values(), key=lambda g: (g["key"], -g["mb"])):
-        g["label"] = f"сироты {g['id'].split(':', 1)[1]}" + (f" ×{len(g['pids'])}" if len(g["pids"]) > 1 else "")
-        targets.append(g)
-    for path, bid, name, mb, pids in heavy_apps(rows):
-        targets.append({"key": "app", "id": "app:" + bid, "label": f"приложение {name}", "mb": mb,
-                        "note": "закроется как по ⌘Q, несохраненное спросит само", "bundle": bid, "name": name})
-    for t in targets:
-        t.setdefault("id", t["key"])
-    return targets
+    building = any(r["label"] in ("Gradle wrapper", "Gradle client", "Gradle worker") for r in owned)
+    ide = any(r["label"] in IDES for r in owned)
+    session_ids = {r["pid"] for r in owned if r["kind"] == "session"}
+    roots = {pid: pid for pid in session_ids if not (ancestors(rows, pid) - {pid}) & session_ids}
+    sessions = family(rows, roots)
+    targets = []
+    for r in owned:
+        pid = r["pid"]
+        if pid in protected or not r["stable"] or pid in jobs:
+            continue
+        kind = r["kind"]
+        if kind == "daemon":
+            if building or any(c["ppid"] == pid and c["kind"] == "build" for c in owned):
+                continue
+            key = "kotlin" if r["label"].startswith("Kotlin") else "gradle"
+            version = gradle_version(r["cmd"])
+            note = f"Gradle {version}" if version else "низкая нагрузка"
+            if version and used and version not in used:
+                note += ", версия не найдена в проектах"
+            if r["cpu"] > BUSY_CPU or r["age"] < 60 or ide:
+                key += "-busy"
+                note = "возможна активная сборка, остановка только с -f"
+            targets.append(process_target(key, r, note))
+        elif kind == "session" and pid in roots:
+            note = idle_session(r)
+            group = sessions[pid]
+            if note and not any(child["cpu"] > BUSY_CPU or child["kind"] in ("build", "daemon")
+                                or child["pid"] in protected for child in group):
+                candidate = process_target("session", r, note, group)
+                candidate["manual"] = r["label"] == SESSIONS[1]
+                targets.append(candidate)
+        elif (jobs and r["ppid"] == "1" and r["age"] >= 300 and r["cpu"] <= BUSY_CPU
+              and not r["exe"].startswith(("/System/", "/usr/libexec/", "/Library/Apple/"))):
+            if kind == "browser" and "--type=" not in r["cmd"] and "--headless" in r["cmd"]:
+                key = "browser"
+            elif kind == "build" and os.path.basename(r["exe"]) in ORPHAN_BUILD_TOOLS:
+                if any(app["label"] in ("Unity", "Xcode") or app["label"] in IDES for app in owned):
+                    continue
+                key = "tool"
+            elif kind == "mcp" or (kind is None and (ORPHAN_TOOLS.search(r["exe"]) or
+                    (INTERPRETERS.fullmatch(os.path.basename(r["exe"])) and ORPHAN_TOOLS.search(r["cmd"])))):
+                key = "orphan"
+            elif kind is None and INTERPRETERS.fullmatch(os.path.basename(r["exe"])):
+                key = "script"
+            else:
+                continue
+            tree = family(rows, {pid: pid})[pid]
+            if any(child["cpu"] > BUSY_CPU or child["pid"] in protected or
+                   child["kind"] in ("session", "service", "daemon") for child in tree):
+                continue
+            targets.append(process_target(key, r, "PPID 1, проверь фоновую задачу", tree))
+    targets.extend(app_targets(rows, protected, front))
+    targets.extend(device_targets(rows))
+    return sorted(targets, key=lambda t: -t["mb"])
+
+
+FILTERS = {"--gradle": {"gradle"}, "--kotlin": {"kotlin"}, "--daemons": {"gradle", "kotlin"},
+           "--sim": {"sim"}, "--emulator": {"emulator"}, "--apps": {"app"}, "--sessions": {"session"},
+           "--orphans": {"orphan"}, "--tools": {"tool"}, "--browsers": {"browser"}}
 
 
 def wanted_keys():
-    picked = set()
-    for flag, keys in (("--daemons", ("gradle", "gradle-stale", "kotlin")), ("--gradle", ("gradle", "gradle-stale")),
-                       ("--kotlin", ("kotlin",)), ("--sim", ("sim",)), ("--emulator", ("emulator",)), ("--orphans", ("orphan",)),
-                       ("--sessions", ("session",)),
-                       ("--apps", ("app",))):
-        if flag in args:
-            picked.update(keys)
-    if picked <= ADDED_ONLY:
-        picked |= DEFAULT_KEYS
+    unknown = set(args[1:]) - set(FILTERS) - {"-y", "--yes", "-f", "--force"}
+    if unknown:
+        sys.exit("Неизвестные параметры ram clean · " + ", ".join(sorted(unknown)))
+    keys = set().union(*(FILTERS[a] for a in args if a in FILTERS)) or {"gradle", "kotlin"}
     if has_flag(args, "-f", "--force"):
-        picked |= {k + "-busy" for k in ("gradle", "kotlin") if k in picked}
-    return picked
+        keys |= {k + "-busy" for k in ("gradle", "kotlin") if k in keys}
+    return keys
+
+
+def print_totals(chosen, title="Процессов в выборе"):
+    count, mb, cmprs = totals(chosen)
+    print(f"{title}  {count} · занимают {mb / 1024:.2f} ГБ · из них сжато {cmprs / 1024:.2f} ГБ")
+    if any(not t["members"] for t in chosen):
+        print("Для части устройств объём памяти неизвестен и не включён в сумму.")
+    print("Объём процессов может отличаться от изменения свободной памяти.")
 
 
 def choose(targets, marked):
     from menu import pick_many
-    rows = [(t["label"], f"{fmt(t['mb']):>9}  {t['label']}" + (f"  \x1b[2m{t['note']}\x1b[0m" if t["note"] else ""))
-            for t in targets]
+    rows = [(t["id"], f"{fmt(t['mb']):>9}  {t['label']}  \x1b[2m{t['note']}\x1b[0m") for t in targets]
 
     def summary(marks):
-        return f"отмечено {len(marks)} · {fmt(sum(targets[i]['mb'] for i in marks)).strip()}"
+        _, mb, _ = totals([targets[i] for i in marks])
+        return f"отмечено {len(marks)} · {mb / 1024:.2f} ГБ"
 
-    picked = pick_many(rows, title="\x1b[1;35mmnrh ram\x1b[0m  \x1b[2mчто остановить?\x1b[0m",
-                       marked={i for i, t in enumerate(targets) if t["key"] in marked or t["id"] in marked}, summary=summary)
+    picked = pick_many(rows, title="\x1b[1;35mmnrh ram\x1b[0m  что остановить?",
+                       marked={i for i, t in enumerate(targets) if t["id"] in marked}, summary=summary)
     return None if picked is None else [targets[i] for i in sorted(picked)]
 
 
 def show_plan(chosen):
     for t in chosen:
-        note = f"  ({t['note']})" if t["note"] else ""
-        print(f"  {fmt(t['mb'])}  {t['label']}{note}")
+        print(f"  {fmt(t['mb'])}  {t['label']} · {t['note']}")
+    print_totals(chosen)
+
+
+def audit(rows, targets):
+    print(header(memory_state()))
+    protected = {r["pid"]: f"{r['label']} · PID {r['pid']}" for r in rows if r["kind"] in ("session", "service")}
+    owners = descendants(rows, protected)
+    groups = defaultdict(list)
+    for r in rows:
+        kind = r["kind"]
+        if kind == "mcp":
+            label = "MCP · " + owners.get(r["pid"], "без родительской CLI-сессии")
+        elif kind in ("service", "build", "daemon", "browser", "session", "sim", "emulator"):
+            label = r["label"]
+        elif r["label"] in ("Unity", "Unity Hub", "Xcode") or r["label"] in IDES:
+            label = r["label"]
+        else:
+            continue
+        groups[label].append(r)
+    print("\nРазработка и автоматизация · только просмотр")
+    print(f"{'ПАМЯТЬ':>10}  {'НЕ СЖАТО':>10}  {'СЖАТО':>10}  ПРОЦЕССЫ")
+    for label, group in sorted(groups.items(), key=lambda p: -sum(r["mem"] for r in p[1])):
+        mb = sum(r["mem"] for r in group)
+        cmprs = sum(r["cmprs"] for r in group)
+        print(f"{fmt(mb):>10}  {fmt(max(mb - cmprs, 0)):>10}  {fmt(cmprs):>10}  {label} ×{len(group)}")
+    if not groups:
+        print("  Процессов разработки не найдено.")
+    front = front_pid()
+    active = next((r["label"] for r in rows if r["pid"] == front), None)
+    if active:
+        print(f"Активное приложение защищено · {active}")
+    else:
+        print("Не удалось определить активное окно. Закрытие приложений отключено.")
+    if any(r["label"] in ("Gradle wrapper", "Gradle client", "Gradle worker") for r in rows):
+        print("Обнаружен Gradle Wrapper, Worker или клиент. Демоны исключены из очистки.")
+    if any(r["kind"] == "emulator" for r in rows) and not any(t["key"] == "emulator" for t in targets):
+        print("Эмулятор виден в процессах, но не подтверждён через adb. Остановка отключена.")
+    print("\nКандидаты для ram clean · ничего не останавливаю")
+    for t in targets:
+        mode = "вручную"
+        if t["key"] in ("gradle", "kotlin"):
+            mode = "по умолчанию"
+        elif t["key"].endswith("-busy"):
+            mode = "только с -f"
+        else:
+            mode = next((flag for flag, keys in FILTERS.items() if t["key"] in keys), mode)
+        print(f"  {fmt(t['mb'])}  {t['label']} · {mode} · {t['note']}")
+    if not targets:
+        print("  Нет доступных кандидатов.")
+    else:
+        print_totals(targets, "Процессов во всех категориях")
+        default = [t for t in targets if t["key"] in ("gradle", "kotlin")]
+        count, mb, _ = totals(default)
+        print(f"По умолчанию для clean -y  {count} · {mb / 1024:.2f} ГБ")
+
+
+def request_stop(t):
+    if "pid" in t:
+        table = process_table()
+        row = table.get(t["pid"])
+        if (not row or identity(row) != t["identity"] or row["uid"] != os.getuid()
+                or (not t["key"].endswith("-busy") and row["cpu"] > BUSY_CPU)
+                or row["pid"] in ancestors(table.values(), str(os.getpid()))):
+            return False
+        if t["key"] in ("gradle", "kotlin") and any(
+                other["uid"] == os.getuid() and re.search(r"(?:^|/)java\s", other["cmd"]) and
+                re.search(r"\bGradle(?:WrapperMain|WorkerMain|Main)\b", other["cmd"]) for other in table.values()):
+            return False
+        os.kill(int(t["pid"]), signal.SIGTERM)
+        return True
+    if t["key"] == "app":
+        table = process_table()
+        front = front_pid()
+        if (not front or front not in table or front in t["members"]
+                or any(pid not in table or identity(table[pid]) != stamp for pid, stamp in t["mains"].items())):
+            return False
+        script = (f'if application id "{t["bundle"]}" is running then\nignoring application responses\n'
+                  f'tell application id "{t["bundle"]}" to quit\nend ignoring\nend if')
+        cmd = ["osascript", "-e", script]
+    elif t["key"] == "sim":
+        cmd = ["xcrun", "simctl", "shutdown", t["udid"]]
+    else:
+        cmd = [t["adb"], "-s", t["serial"], "emu", "kill"]
+    result = subprocess.run(cmd, capture_output=True, timeout=60)
+    if result.returncode:
+        raise OSError(f"код возврата {result.returncode}")
+    return True
+
+
+def finished(t, table, sims, emus):
+    if t["key"] == "sim":
+        return bool(sims and t["udid"] in sims and sims[t["udid"]][0] == "Shutdown")
+    if t["key"] == "emulator":
+        return emus is not None and t["serial"] not in emus
+    roots = t["mains"] if "mains" in t else {t["pid"]: t["identity"]}
+    return bool(table) and all(pid not in table or table[pid]["start"] != stamp[1] for pid, stamp in roots.items())
+
+
+def report(before, after):
+    def free(state):
+        return max(state["total"] - state["used"], 0)
+
+    print(f"Было свободно   {free(before):.2f} ГБ из {before['total']:.0f} ГБ")
+    print(f"Стало свободно  {free(after):.2f} ГБ из {after['total']:.0f} ГБ")
+    print(f"Изменение свободной памяти  {free(after) - free(before):+.2f} ГБ")
+    print(f"Сжато  {before['compressed']:.2f} → {after['compressed']:.2f} ГБ"
+          f" · swap  {before['swap']:.2f} → {after['swap']:.2f} ГБ")
+    print(f"Давление памяти  {before['pressure']} → {after['pressure']}")
 
 
 def stop(chosen):
-    before = memory_state()
-    pids = [p for t in chosen for p in t.get("pids", [])]
-    if pids:
-        stop_daemons(pids)
-    apps = [t for t in chosen if t["key"] == "app"]
-    for t in apps:
-        quit_app(t["bundle"])
-    for t in chosen:
-        for pid in t.get("term", []):
-            try:
-                os.kill(int(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-    for t in chosen:
-        if t["key"] == "sim":
-            run(["xcrun", "simctl", "shutdown", t["udid"]], timeout=120)
-    emus = [t for t in chosen if t["key"] == "emulator"]
-    for t in emus:
-        run([t["adb"], "-s", t["serial"], "emu", "kill"], timeout=60)
-    for _ in range(15 if emus else 0):
-        if not set(t["serial"] for t in emus) & set(running_emulators(emus[0]["adb"])):
-            break
-        time.sleep(1)
-    time.sleep(3)
-    still = {t["label"] for t in apps if any(t["bundle"] == bid for _, bid, _, _, _ in heavy_apps(collect()))}
-    if still:
-        print("Еще не закрылись (наверное, ждут ответа про несохраненное): " + ", ".join(sorted(still)))
-    after = memory_state()
-    print(f"Свободно: {max(before['total'] - before['used'], 0):.1f} -> "
-          f"{max(after['total'] - after['used'], 0):.1f} ГБ   |   swap: {before['swap']:.1f} -> {after['swap']:.1f} ГБ"
-          f"   |   давление: {before['pressure']}"
-          + (f" -> {after['pressure']}" if after["pressure"] != before["pressure"] else ""))
-    if after["swap"] > 0.5 and after["swap"] >= before["swap"] - 0.1:
-        print("Swap сам уменьшается не сразу: macOS подтягивает страницы обратно по мере обращения к ним.")
-
-
-def clean():
-    rows = collect()
+    print("Повторно проверяю процессы…", flush=True)
+    rows = collect(sample=True)
     if not rows:
         print(no_processes())
-        print(PS_BLOCKED_HINT + " Здесь можно остановить только симуляторы.\n")
-    targets = find_targets(rows)
-    marked = wanted_keys()
-    interactive = sys.stdin.isatty() and sys.stdout.isatty() and not has_flag(args, "-y", "--yes")
-    chosen = []
-    if not targets:
-        print("Останавливать нечего.")
-    elif interactive:
-        from menu import choice
-        while True:
-            chosen = choose(targets, marked)
-            if not chosen:
-                print("Ничего не остановлено.")
-                chosen = []
-                break
-            print("Будет остановлено:")
-            show_plan(chosen)
-            print()
-            answer = choice("Остановить?", [("go", "Остановить", "yд"), ("back", "← К списку", "nн"),
-                                            ("quit", "Выйти", "qй")], default=0, back="back")
-            if answer == "go":
-                break
-            if answer == "quit":
-                print("Ничего не остановлено.")
-                chosen = []
-                break
-            marked = {t["id"] for t in chosen}
-    else:
-        chosen = [t for t in targets if t["key"] in marked]
-        skipped = [t for t in targets if t["key"].endswith("-busy") and t["key"][:-5] in marked and t not in chosen]
-        if not chosen:
-            print("Останавливать нечего" + (": демоны заняты сборкой, снять их: mnrh ram clean -f." if skipped else "."))
-        else:
-            print("Будет остановлено:")
-            show_plan(chosen)
-            if skipped:
-                print(f"  пропускаю занятые сборкой демоны: {sum(len(t['pids']) for t in skipped)} (снять и их: -f)")
-            if not confirm("Остановить?", has_flag(args, "-y", "--yes")):
-                print("Отменено.")
-                return
-        left = [t for t in targets if t["key"] == "emulator" and t not in chosen]
-        if sum(t["mb"] for t in left) >= 512:
-            print(f"Android-эмуляторы держат {fmt(sum(t['mb'] for t in left)).strip()}, их не трогал: "
-                  f"{CLEAN_HINT} --emulator")
-    if chosen:
-        stop(chosen)
+        return 1
+    current = {t["id"]: t for t in find_targets(rows)}
+    before = memory_state()
+    waiting = []
+    skipped = errors = done = 0
+    for old in chosen:
+        t = current.get(old["id"])
+        try:
+            if (not t or t.get("identity") != old.get("identity") or t.get("mains") != old.get("mains")
+                    or t.get("bundle") != old.get("bundle")
+                    or ("pid" in t and not t["members"].keys() <= old["members"].keys())
+                    or not request_stop(t)):
+                print(f"  Пропущено · {old['label']} · состояние изменилось")
+                skipped += 1
+                continue
+            waiting.append(t)
+        except (OSError, subprocess.SubprocessError) as err:
+            print(f"  Ошибка · {old['label']} · {err}")
+            errors += 1
+    deadline = time.monotonic() + 10
+    while waiting and time.monotonic() < deadline:
+        time.sleep(0.5)
+        table = process_table()
+        sims = simulator_list() if any(t["key"] == "sim" for t in waiting) else None
+        adb = next((t["adb"] for t in waiting if t["key"] == "emulator"), None)
+        emus = emulator_list(adb) if adb else None
+        for t in waiting[:]:
+            if finished(t, table, sims, emus):
+                print(f"  ✓ {t['label']}")
+                done += 1
+                waiting.remove(t)
+    for t in waiting:
+        print(f"  Не удалось подтвердить остановку · {t['label']}")
+    errors += len(waiting)
+    print(f"\nЗавершено {done} · пропущено {skipped} · ошибок {errors}")
+    report(before, memory_state())
+    return 1 if errors else 0
 
-    left = [t for t in targets if t["key"] == "app" and t not in chosen][:3]
-    if left and not interactive:
-        print("Больше всего еще держат приложения: " + ", ".join(f"{t['name']} {fmt(t['mb']).strip()}" for t in left)
-              + f". Закрыть их: {CLEAN_HINT} --apps")
+
+def clean(audit_only=False, list_only=False):
+    keys = set() if audit_only else wanted_keys()
+    rows = collect(sample=True)
     if not rows:
-        # процессов не видно: «нечего останавливать» тут не значит, что все чисто
-        sys.exit(1)
+        print(no_processes())
+        print(PS_BLOCKED_HINT)
+        return 1
+    targets = find_targets(rows)
+    if audit_only:
+        audit(rows, targets)
+        return 0
+    if list_only:
+        daemons = [t for t in targets if t["key"].split("-")[0] in ("gradle", "kotlin")]
+        if daemons:
+            show_plan(daemons)
+        else:
+            print("Нет доступных демонов. Активные сборки защищены.")
+        return 0
+    if any(t["key"].endswith("-busy") and t["key"][:-5] in keys and t["key"] not in keys for t in targets):
+        print("Занятые или недавно запущенные демоны пропущены. Подробности · mnrh ram audit")
+    targets = [t for t in targets if not t["key"].endswith("-busy") or t["key"] in keys]
+    if any(flag in FILTERS for flag in args):
+        targets = [t for t in targets if t["key"] in keys]
+    if not targets:
+        print("Нет подходящих процессов. Подробности · mnrh ram audit")
+        return 0
+    marked = {t["id"] for t in targets if t["key"] in keys and not t.get("manual")}
+    if any(t.get("manual") and t["key"] in keys for t in targets):
+        print("Сессии Codex выбираются только вручную. Низкая нагрузка не подтверждает простой.")
+    if has_flag(args, "-y", "--yes") or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        chosen = [t for t in targets if t["id"] in marked]
+        if not chosen:
+            print("Нет отмеченных процессов. Посмотреть остальные · mnrh ram audit")
+            return 0
+        show_plan(chosen)
+        if not has_flag(args, "-y", "--yes"):
+            print("Без терминала для остановки требуется -y.")
+            return 2
+        return stop(chosen)
+
+    from menu import choice
+    while True:
+        chosen = choose(targets, marked)
+        if not chosen:
+            break
+        show_plan(chosen)
+        answer = choice("Остановить?", [("go", "Остановить", "yд"), ("back", "← К списку", "nн"),
+                                        ("quit", "Выйти", "qй")], default=1, back="back")
+        if answer == "go":
+            return stop(chosen)
+        if answer == "quit":
+            break
+        marked = {t["id"] for t in chosen}
+    print("Ничего не остановлено.")
+    return 0
 
 
 GRADLE_PROPS = os.path.join(HOME, ".gradle", "gradle.properties")
@@ -763,7 +872,7 @@ def tune():
     print()
 
     rows = []
-    for proj in projects():
+    for proj in projects(include_worktrees=True):
         props = read_props(os.path.join(proj, "gradle.properties"))
         if props is None:
             continue
@@ -832,7 +941,9 @@ def write_prop(path, key, value):
 
 if __name__ == "__main__":
     if args and args[0] == "clean":
-        clean()
+        sys.exit(clean())
+    elif args and args[0] == "audit":
+        sys.exit(clean(audit_only=True))
     elif args and args[0] == "watch":
         watch()
     elif args and args[0] == "tune":

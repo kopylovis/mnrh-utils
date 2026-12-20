@@ -7,8 +7,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (BAD, OK, confirm, du_bytes, has_flag, human, konan_prebuilts, konan_unused, kotlin_version_of,
-                     kotlin_versions_in_use, paint, projects, remove_under_home, version_key)
+from mnrhlib import (BAD, OK, du_bytes, has_flag, human, konan_prebuilts, konan_unused, kotlin_version_of,
+                     kotlin_versions_in_use, paint, projects, version_key)
+
+from project_update import guarded, scope
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "clean", "--check", "update")):
@@ -18,7 +20,7 @@ if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "clean"
     print("mnrh kotlin update             обновить Kotlin до последней версии: выбрать проекты в списке")
     print("mnrh kotlin update <проект>… -y   без вопросов; --all — все отстающие; --version 2.4.21 — своя версия")
     print("mnrh kotlin clean              удалить Kotlin/Native версий, которые не использует ни один проект")
-    print("                               без терминала нужен -y")
+    print("                               -n для предпросмотра, без терминала для удаления нужен -y")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 assume_yes = has_flag(args, "-y", "--yes")
 METADATA = "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/maven-metadata.xml"
@@ -68,30 +70,8 @@ def status():
 
 
 def clean():
-    used = kotlin_versions_in_use()
-    if not used:
-        print("Ни в одном проекте не нашёл версию Kotlin — не трогаю ничего, чтобы не удалить нужное.")
-        return
-    old, deps = konan_unused(used)
-    targets = old + deps
-    if not targets:
-        print(f"Удалять нечего: в ~/.konan только версии из проектов ({', '.join(sorted(used))}).")
-        return
-    total = sizes(targets)
-    names = [os.path.basename(p).rsplit("-", 1)[-1] for p in old]
-    what = []
-    if names:
-        what.append(f"Kotlin/Native {', '.join(sorted(names, key=version_key))}")
-    if deps:
-        what.append(f"LLVM и инструменты старых версий ({len(deps)})")
-    print(f"Будет удалено {human(total)}: {'; '.join(what)}")
-    print(paint(f"Остаются версии из проектов: {', '.join(sorted(used, key=version_key))}", "2"))
-    if not confirm("Удалить?", assume_yes):
-        print("Отменено.")
-        return
-    for p in targets:
-        remove_under_home(p)
-    print(f"Готово, освобождено около {human(total)}.")
+    from disk import scoped_clean
+    scoped_clean("kotlin", args[1:])
 
 
 def ksp_tied(proj, current):
@@ -107,17 +87,13 @@ def ksp_tied(proj, current):
 def update_one(proj, target):
     current, path, rx = kotlin_version_of(proj)
     rel = os.path.relpath(path, proj)
-    dirty = subprocess.run(["git", "-C", proj, "status", "--porcelain", "--", rel],
-                           capture_output=True, text=True).stdout.strip()
-    if dirty:
-        return False, f"в {rel} есть незакоммиченные правки, пропускаю"
     ksp = ksp_tied(proj, current)
     if ksp:
         return False, f"KSP {ksp} собран под Kotlin {current}: сначала обнови KSP (KSP2, версии 2.x, от Kotlin не зависит)"
     saved = open(path, encoding="utf-8").read()
     with open(path, "w", encoding="utf-8") as f:
         f.write(rx.sub(lambda m: m.group(1) + target + m.group(3), saved, count=1))
-    if not os.access(os.path.join(proj, "gradlew"), os.X_OK):
+    if not os.path.exists(os.path.join(proj, "gradlew")):
         return True, f"изменён {rel}; gradlew нет, сборку не проверял"
     started = time.time()
     try:
@@ -127,8 +103,6 @@ def update_one(proj, target):
     except subprocess.TimeoutExpired:
         ok, out = False, "не уложился в 30 минут"
     if not ok:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(saved)
         m = re.search(r"\* What went wrong:\s*(.*?)(?:\n\s*\* Try:|\Z)", out, re.S)
         tail = "\n".join("      " + l.strip() for l in (m.group(1) if m else out).splitlines() if l.strip())[-1200:]
         return False, f"проект на Kotlin {target} не настроился, {rel} вернул как был:\n{tail}"
@@ -136,21 +110,15 @@ def update_one(proj, target):
 
 
 def update():
-    target = None
-    if "--version" in args:
-        i = args.index("--version")
-        target = args[i + 1] if i + 1 < len(args) else None
+    target, selected, names = scope("kotlin", args[1:])
     target = target or latest()
     if not target:
         sys.exit("Не узнал последнюю версию Kotlin: нет сети? Укажи сам: mnrh kotlin update --version 2.4.21")
-    names = [a for a in args[1:] if not a.startswith("-") and a != target]
     behind = []
-    for proj in projects():
+    for proj in selected:
         info = kotlin_version_of(proj)
         if info and version_key(info[0]) < version_key(target):
             behind.append((proj, info[0]))
-    if names:
-        behind = [b for b in behind if any(os.path.basename(b[0]).startswith(n) for n in names)]
     if not behind:
         print(f"Все проекты уже на Kotlin {target} или новее." if not names else "Среди названных отстающих нет.")
         return
@@ -176,22 +144,21 @@ def update():
                 print("Ничего не менял.")
                 return
         behind = [behind[i] for i in sorted(picked)]
-    elif not assume_yes and not has_flag(args, "--all") and not names:
-        print("Не терминал, выбрать нельзя. Без вопросов: mnrh kotlin update --all -y или mnrh kotlin update <проект> -y")
-        sys.exit(2)
     print(paint(f"Обновляю до Kotlin {target}: {', '.join(os.path.basename(p) for p, _ in behind)}", "1;34"))
     print(paint("Каждый проект настраивается на новой версии (./gradlew help) — это и есть проверка. "
                 "Первый раз скачаются плагины Kotlin.", "2"))
     done = []
     for proj, cur in behind:
         print(f"  {os.path.basename(proj)}: {cur} → {target} …", flush=True)
-        ok, msg = update_one(proj, target)
+        ok, msg = guarded(proj, [kotlin_version_of(proj)[1]], update_one, target)
         print(f"    {OK if ok else BAD} {msg}")
         if ok:
             done.append(os.path.basename(proj))
     if done:
         print(paint(f"\nГотово: {', '.join(done)}. Изменения не закоммичены — проверь сборку и закоммить. "
                     f"Старый Kotlin/Native убрать потом: mnrh kotlin clean", "2"))
+    if len(done) != len(behind):
+        sys.exit(1)
 
 
 if args and args[0] == "clean":

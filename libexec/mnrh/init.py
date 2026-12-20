@@ -6,7 +6,7 @@ import sys
 LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
 sys.path.insert(0, LIB)
 from mnrhlib import CONFIG, DEFAULT_DEV, HOME, agentmeister_path, has_flag, paint, read_config, tilde, write_config
-from menu import pick
+from menu import ask_text, pick
 
 CANDIDATES = ["Developer", "Projects", "AndroidStudioProjects", "StudioProjects", "IdeaProjects",
               "XcodeProjects", "code", "src", "dev", "git", "repos", "work",
@@ -77,7 +77,7 @@ def choose_projects():
         return store(DEFAULT_DEV)
     if choice == "other":
         try:
-            raw = input("Путь к папке с проектами: ").strip()
+            raw = (ask_text("Путь к папке с проектами") or "").strip()
         except EOFError:
             return None
         path = os.path.abspath(os.path.expanduser(raw)) if raw else ""
@@ -99,7 +99,9 @@ def connect_claude():
     i = pick([("да", "да — /restart, /forget, MCP-сервер agentmeister и хук zsh"), ("нет", "нет, позже: agentmeister setup")],
              title="Подключить agentmeister к Claude Code?", label="Claude Code")
     if i == 0:
-        subprocess.run([cm, "setup"])
+        if subprocess.run([cm, "setup"]).returncode:
+            sys.exit("Папка сохранена. Настройка Agentmeister не завершена.")
+        print("Agentmeister настроен.")
 
 
 def main():

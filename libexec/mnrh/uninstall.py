@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (HOME, OK, BAD, RECENT_DAYS, SUFFIXES, bundle_info, confirm, du_bytes, find_apps, has_flag, human,
+from mnrhlib import (APP_DIRS, checked, clean_options, HOME, OK, BAD, RECENT_DAYS, SUFFIXES, bundle_info, confirm, du_bytes, find_apps, has_flag, human,
                      last_change, orphan_paths, paint, run, strip, tilde)
 
 args = sys.argv[1:]
@@ -21,14 +21,13 @@ if has_flag(args, "-h", "--help") or not args:
     print("   -n                         только показать, ничего не трогать")
     sys.exit(0 if args else 2)
 assume_yes = has_flag(args, "-y", "--yes")
-dry = has_flag(args, "-n", "--dry-run")
+dry = clean_options([a for a in args if a.startswith("-")], "--orphans")
 
 LIB = os.path.join(HOME, "Library")
 # Где приложения оставляют данные и как там называются папки и файлы.
-BY_ID = ["Caches", "Preferences", "Containers", "Group Containers", "Saved Application State", "HTTPStorages",
+BY_ID = ["Caches", "Preferences", "Containers", "Saved Application State", "HTTPStorages",
          "WebKit", "Application Scripts", "Cookies", "Application Support", "Logs", "LaunchAgents",
          os.path.join("Preferences", "ByHost")]
-BY_NAME = ["Application Support", "Caches", "Logs"]
 def find_app(query):
     candidates = [a for a in find_apps(query) if not a.startswith("/System/")]
     if len(candidates) > 1:
@@ -39,8 +38,13 @@ def find_app(query):
     return candidates[0] if candidates else None
 
 
-def leftovers(bundle_id, app_name):
-    found = set()
+def leftovers(bundle_id, target):
+    for directory in APP_DIRS:
+        for app in glob.glob(os.path.join(directory, "*.app")):
+            if os.path.realpath(app) != os.path.realpath(target) and bundle_info(app)[0] == bundle_id:
+                print("Установлена ещё одна копия приложения. Общие данные останутся.")
+                return []
+    found = []
     for sub in BY_ID:
         d = os.path.join(LIB, sub)
         try:
@@ -48,14 +52,8 @@ def leftovers(bundle_id, app_name):
         except OSError:
             continue
         for n in names:
-            base = strip(n)
-            if base == bundle_id or base.startswith(bundle_id + ".") or base.endswith("." + bundle_id) \
-                    or (sub.endswith("ByHost") and n.startswith(bundle_id + ".")):
-                found.add(os.path.join(d, n))
-    for sub in BY_NAME:
-        p = os.path.join(LIB, sub, app_name)
-        if app_name and os.path.exists(p):
-            found.add(p)
+            if strip(n) == bundle_id and not os.path.islink(os.path.join(d, n)):
+                found.append(os.path.join(d, n))
     return sorted(found)
 
 
@@ -70,7 +68,9 @@ def brew_cask(app):
     for meta in glob.glob("/opt/homebrew/Caskroom/*/.metadata/*/*/Casks/*") + \
             glob.glob("/usr/local/Caskroom/*/.metadata/*/*/Casks/*"):
         try:
-            if name in open(meta, errors="ignore").read():
+            with open(meta, errors="ignore") as f:
+                text = f.read()
+            if re.search(r"""(?:\bapp\s+|"app"\s*:\s*\[\s*)["']""" + re.escape(name) + r"""["']""", text):
                 return meta.split("/Caskroom/")[1].split("/")[0]
         except OSError:
             continue
@@ -109,7 +109,7 @@ def uninstall(query):
         sys.exit(f"У {app} нет Info.plist с идентификатором — не рискую.")
     if app.startswith("/System/") or bundle_id in ("com.apple.Safari",):
         sys.exit("Это системное приложение macOS, удалить его нельзя.")
-    rest = leftovers(bundle_id, name)
+    rest = leftovers(bundle_id, app)
     size = sizes([app] + rest)
     print(f"{paint(os.path.basename(app)[:-4], '1')} ({bundle_id}), {human(size[app])}")
     if rest:
@@ -124,19 +124,31 @@ def uninstall(query):
         print(paint(f"Поставлено через brew ({cask}): приложение удалю через brew uninstall --cask.", "2"))
     if dry:
         return
-    if not confirm(f"Удалить в Корзину, всего {human(total)}?", assume_yes):
+    action = "Удалить приложение через brew, данные в Корзину" if cask else "Перенести в Корзину"
+    if not confirm(f"{action}, всего {human(total)}?", assume_yes):
         print("Отменено.")
         return
-    run(["osascript", "-e", f'if application id "{bundle_id}" is running then tell application id "{bundle_id}" to quit'],
-        timeout=15)
+    test = f'application id "{bundle_id}" is running'
+    try:
+        checked(["osascript", "-e", f'if {test} then tell application id "{bundle_id}" to quit'], timeout=15)
+        if checked(["osascript", "-e", test], timeout=10).strip() != "false":
+            sys.exit("Приложение не закрылось. Данные оставлены на месте.")
+        if bundle_info(app)[0] != bundle_id or not set(rest) <= set(leftovers(bundle_id, app)):
+            sys.exit("Список данных изменился. Повтори проверку.")
+        if cask:
+            checked(["brew", "uninstall", "--cask", cask], timeout=300)
+            if os.path.lexists(app):
+                sys.exit("Homebrew не удалил приложение. Данные оставлены на месте.")
+    except OSError as err:
+        sys.exit(f"Удаление прервано · {err}. Данные оставлены на месте.")
     if cask:
-        subprocess.run(["brew", "uninstall", "--cask", cask])
         targets = rest
     else:
         targets = [app] + rest
-    moved = to_trash(targets)
-    print(f"{OK} В Корзине: {len(moved)} из {len(targets)}" + ("" if len(moved) == len(targets)
-                                                               else " — остальное без прав, см. выше"))
+    moved = to_trash(targets) if targets else []
+    if len(moved) != len(targets) or any(os.path.lexists(p) for p in targets):
+        sys.exit(f"Удалено не всё. В Корзине {len(moved)} из {len(targets)}.")
+    print(f"{OK} Приложение удалено. В Корзине {len(moved)} объектов.")
 
 
 def orphans():
@@ -162,7 +174,11 @@ def orphans():
     if not confirm("Перенести в Корзину то, что можно убрать?", assume_yes):
         print("Отменено.")
         return
+    if not set(found) <= set(orphan_paths()) or any(time.time() - last_change(p) < RECENT_DAYS * 86400 for p in found):
+        sys.exit("Список остатков изменился. Повтори проверку.")
     moved = to_trash(found)
+    if len(moved) != len(found):
+        sys.exit("Удалены не все остатки.")
     print(f"{OK} В Корзине: {len(moved)}, около {human(sum(size[p] for p in moved))}")
 
 
@@ -170,6 +186,6 @@ if has_flag(args, "--orphans"):
     orphans()
 else:
     query = next((a for a in args if not a.startswith("-")), None)
-    if not query:
+    if not query or sum(not a.startswith("-") for a in args) != 1:
         sys.exit("mnrh uninstall <Приложение>")
     uninstall(query)

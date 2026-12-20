@@ -3,35 +3,26 @@ import os
 import plistlib
 import re
 import shutil
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import HOME, OK, WARN, gradle_versions_in_use, has_flag, paint, run, settings_path, version_key
+from mnrhlib import apple_updates, brew_check, checked, HOME, OK, WARN, gradle_versions_in_use, has_flag, paint, settings_path, version_key
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or args:
     print("mnrh outdated   что пора обновить: macOS и программы Apple, Homebrew, Android Studio и SDK,")
-    print("                Gradle в проектах. Только показывает, ничего не ставит (нужна сеть, до 30 секунд)")
+    print("                Gradle в проектах. Только показывает, ничего не ставит (нужна сеть, до двух минут)")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 
 SDK = os.environ.get("ANDROID_HOME") or os.path.join(HOME, "Library", "Android", "sdk")
 STUDIO = "/Applications/Android Studio.app"
 
 
-def macos():
-    out = run(["softwareupdate", "-l"], timeout=90)
-    items = re.findall(r"Title: ([^,]+), Version: ([^,]+),.*?(Action: restart)?,?\s*$", out, re.M)
-    return [(t.strip(), v.strip(), bool(r)) for t, v, r in items]
-
-
 def brew():
     if not shutil.which("brew"):
         return None
-    env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
-    r = subprocess.run(["brew", "outdated", "--verbose"], capture_output=True, text=True, env=env, timeout=120)
-    return [l for l in r.stdout.splitlines() if l.strip()]
+    return [l for l in brew_check("outdated", "--verbose").splitlines() if l.strip()]
 
 
 def android():
@@ -51,11 +42,9 @@ def android():
         jbr = os.path.join(STUDIO, "Contents", "jbr", "Contents", "Home")
         if not env.get("JAVA_HOME") and os.path.isdir(jbr):
             env["JAVA_HOME"] = jbr
-        try:
-            out = subprocess.run([manager, "--list", "--newer"], capture_output=True, text=True,
-                                 env=env, timeout=120).stdout
-        except subprocess.TimeoutExpired:
-            out = ""
+        out = checked([manager, "--list", "--newer"], env=env, timeout=120)
+        if not out.strip():
+            raise OSError("sdkmanager не вернул данные")
         info["old_tools"] = "only understands SDK XML versions up to" in out
         updates = out.split("Available Updates:", 1)[1] if "Available Updates:" in out else ""
         info["updates"] = [re.sub(r"\s*\|\s*", " ", l).strip() for l in updates.splitlines()
@@ -64,24 +53,40 @@ def android():
 
 
 def gradle_latest():
-    out = run(["curl", "-sS", "--max-time", "10", "https://services.gradle.org/versions/current"])
+    out = checked(["curl", "-fsS", "--max-time", "10", "https://services.gradle.org/versions/current"])
     m = re.search(r'"version"\s*:\s*"([^"]+)"', out)
-    return m.group(1) if m else None
+    if not m:
+        raise OSError("нет данных о Gradle")
+    return m.group(1)
 
 
 def section(title):
     print(f"\n{paint(title, '1')}")
 
 
-print("Проверяю обновления, это до 30 секунд...", end="", flush=True)
+print("Проверяю обновления…", flush=True)
+errors = {}
+
+
+def read_check(name, future, fallback):
+    try:
+        return future.result()
+    except (OSError, ValueError, plistlib.InvalidFileException) as err:
+        errors[name] = str(err)
+        return fallback
+
+
 with ThreadPoolExecutor(max_workers=4) as pool:
-    f_mac, f_brew, f_android, f_gradle = (pool.submit(macos), pool.submit(brew), pool.submit(android),
-                                          pool.submit(gradle_latest))
-    mac, formulae, droid, gradle_now = f_mac.result(), f_brew.result(), f_android.result(), f_gradle.result()
-print("\r" + " " * 45 + "\r", end="")
+    jobs = [pool.submit(fn) for fn in (apple_updates, brew, android, gradle_latest)]
+    mac = read_check("macOS", jobs[0], [])
+    formulae = read_check("Homebrew", jobs[1], None)
+    droid = read_check("Android", jobs[2], {})
+    gradle_now = read_check("Gradle", jobs[3], None)
+for name, reason in errors.items():
+    print(f"{WARN} {name} · не удалось проверить · {reason}")
 
 section("macOS и программы Apple")
-if not mac:
+if not mac and "macOS" not in errors:
     print(f"  {OK} Обновлений нет")
 for title, version, restart in mac:
     name = title if title.endswith(version) else f"{title} {version}"
@@ -102,7 +107,9 @@ if formulae is not None:
 section("Android")
 if droid.get("studio"):
     print(f"  Android Studio {droid['studio']}" + paint("  (обновляется из самой студии: Help → Check for Updates)", "2"))
-if droid.get("tools") is None:
+if "Android" in errors:
+    print("  Данные SDK недоступны")
+elif droid.get("tools") is None:
     print(f"  {WARN} Нет command-line tools: SDK Manager → SDK Tools → Android SDK Command-line Tools (latest)")
 elif droid.get("old_tools") or droid.get("tools") != "latest":
     print(f"  {WARN} Command-line tools устарели ({droid['tools']}): не понимают новый формат SDK.")
@@ -120,7 +127,9 @@ if not used:
     print("  Проектов с Gradle wrapper нет.")
 for v in sorted(used, key=version_key, reverse=True):
     behind = gradle_now and version_key(v) < version_key(gradle_now)
-    mark = WARN if behind else OK
+    mark = WARN if behind or not gradle_now else OK
     print(f"  {mark} {v:<8} {', '.join(sorted(used[v]))}")
 if gradle_now and any(version_key(v) < version_key(gradle_now) for v in used):
     print(paint(f"  Последний Gradle {gradle_now}. Обновить проект: ./gradlew wrapper --gradle-version {gradle_now}", "2"))
+
+sys.exit(1 if errors else 0)

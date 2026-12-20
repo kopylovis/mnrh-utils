@@ -9,7 +9,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 from mnrhlib import BAD, HOME, OK, WARN, git_versions, human, has_flag, macos_path_entry, paint, ps_allowed, run, \
-    settings_path, tilde, version_key
+    login_path, settings_path, tilde, version_key
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help"):
@@ -82,7 +82,7 @@ def check_memory():
         mem = top_mem()
         total = sum(mem.get(p, 0) for p in daemons)
         level = "warn" if total > 1073741824 else "ok"
-        item(level, f"демоны сборки: {len(daemons)}, держат {human(total)}", "mnrh killdaemons stop" if level == "warn" else None)
+        item(level, f"демоны сборки: {len(daemons)}, держат {human(total)}", "mnrh ram clean --daemons" if level == "warn" else None)
     elif not ps_allowed():
         item("warn", "демоны сборки не видны: запуск ps запрещен (песочница proxy-сессии)", "mnrh ram в обычном терминале")
     else:
@@ -110,9 +110,10 @@ def check_shell():
     else:
         item("ok", text)
 
-    env = {"HOME": HOME, "TERM": "xterm", "SHELL": "/bin/zsh"}
-    path = run(["/bin/zsh", "-l", "-i", "-c", "echo $PATH"], timeout=20, env=env).strip().splitlines()
-    entries = path[-1].split(":") if path else []
+    entries = login_path()
+    if not entries:
+        item("warn", "не удалось прочитать PATH из zsh")
+        return
     dead = [p for p in entries if p and not os.path.isdir(p) and not macos_path_entry(p)]
     dups = sorted({p for p in entries if entries.count(p) > 1})
     if dead:
@@ -271,19 +272,24 @@ def check_battery():
 
 def check_full():
     section("Обновления")
-    upd = run(["softwareupdate", "--list"], timeout=180)
-    titles = re.findall(r"Title: ([^,]+), Version: ([^,]+)", upd)
-    if titles:
-        for t, v in titles:
-            item("warn", f"доступно: {t} {v}")
-    else:
-        item("ok", "macOS обновлён")
+    from mnrhlib import apple_updates, brew_check
+    try:
+        titles = apple_updates()
+        for title, version, _ in titles:
+            item("warn", f"доступно · {title} {version}")
+        if not titles:
+            item("ok", "macOS обновлён")
+    except OSError as err:
+        item("bad", str(err))
     if shutil.which("brew"):
-        missing = run(["brew", "missing"], timeout=120).strip()
-        if missing:
-            item("warn", f"brew: не хватает зависимостей: {missing}", "brew install <пакет>")
-        else:
-            item("ok", "brew: зависимости на месте")
+        try:
+            missing = brew_check("missing").strip()
+            if missing:
+                item("warn", f"brew · не хватает зависимостей · {missing}", "brew install <пакет>")
+            else:
+                item("ok", "brew · зависимости на месте")
+        except OSError as err:
+            item("bad", f"Не удалось проверить зависимости Homebrew · {err}")
 
 
 for fn in (check_disk, check_memory, check_shell, check_links, check_claude, check_launchd, check_security, check_battery):

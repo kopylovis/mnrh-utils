@@ -19,10 +19,6 @@ menu_lib.BRAND = "mnrh"
 TTY = sys.stdout.isatty()
 
 
-def bold(text):
-    return f"\033[1m{text}\033[0m" if TTY else text
-
-
 def title(text):
     return f"\033[1;35m{text}\033[0m" if TTY else text
 
@@ -31,7 +27,7 @@ def subtitle(text):
     return f"\033[1;34m{text}\033[0m" if TTY else text
 
 
-def load(registry, have):
+def load(registry, have, full=False, direct=False):
     """[(группа, имя, описание, [(аргументы, что делает)])] — только команды, которые есть."""
     have = have.split()
     items, seen = [], set()
@@ -41,14 +37,17 @@ def load(registry, have):
             if line.startswith("#") or len(cols) < 3 or cols[1] not in have:
                 continue
             seen.add(cols[1])
-            if cols[0] == "-":
+            if cols[0] == "По имени" and not (full or direct):
                 continue
+            if cols[0] == "-":
+                if not full:
+                    continue
+                cols[0] = "Совместимость"
             actions = []
             for part in (cols[3].split(";;") if len(cols) > 3 and cols[3] else []):
                 a, _, label = part.partition("|")
                 actions.append((a.strip(), label.strip()))
             items.append((cols[0], cols[1], cols[2], actions or [("", cols[2])]))
-            seen.add(cols[1])
     for name in have:
         if name not in seen:
             items.append(("Другое", name, "", [("", "")]))
@@ -89,7 +88,10 @@ def ask(action, screen=None, title="", note=()):
             value = screen.ask(p[1:-1], title=title, note=note)
             if not value or not value.strip():
                 return None
-            out += shlex.split(value)
+            try:
+                out.extend(shlex.split(value) if p == "<команда>" else [value])
+            except ValueError:
+                return None
         else:
             out.append(p)
     return out
@@ -109,7 +111,10 @@ def prompt(action, tty, answers):
             value = answers.readline().strip()
             if not value:
                 return None
-            out += shlex.split(value)
+            try:
+                out.extend(shlex.split(value) if p == "<команда>" else [value])
+            except ValueError:
+                return None
         else:
             out.append(p)
     return out
@@ -166,6 +171,8 @@ def run_here(screen, name, rest):
     обычном терминале."""
     title = " ".join(["mnrh", name] + [shlex.quote(a) for a in rest])
     code, out = run_framed(screen, [MNRH, name] + rest, title, env=dict(os.environ, MNRH_NO_MENU="1"))
+    if code == 130:
+        return False
     if restart_pending():
         return False
     if show_output(screen, out, title, code):
@@ -239,7 +246,7 @@ def main():
     if sys.argv[1:2] == ["actions"]:
         return actions(*sys.argv[2:5])
     mode, registry, have, version = sys.argv[1:5]
-    items = load(registry, have)
+    items = load(registry, have, full=mode == "help" and sys.argv[5:6] == ["all"])
     if mode == "help":
         show_help(items, version, len(sys.argv) > 5 and sys.argv[5] == "all")
         return 0
@@ -256,7 +263,7 @@ def main():
 
 
 def actions(registry, name, at="0"):
-    found = [(d, a) for _, n, d, a in load(registry, name) if n == name]
+    found = [(d, a) for _, n, d, a in load(registry, name, direct=True) if n == name]
     if not found or len(found[0][1]) < 2:
         return 3
     desc, acts = found[0]
@@ -295,7 +302,7 @@ def after(rc):
     if restart_pending():
         return 1
     if rc == "130":
-        return 0
+        return 1
     from menu import choice
     head = "\x1b[32m✓ Готово\x1b[0m" if rc in ("0", "") else f"\x1b[33m! Завершилось с кодом {rc}\x1b[0m"
     try:
@@ -306,4 +313,5 @@ def after(rc):
     return 0 if answer == "menu" else 1
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

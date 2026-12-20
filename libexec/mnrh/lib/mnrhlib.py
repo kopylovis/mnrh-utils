@@ -21,11 +21,48 @@ def parse_env(env=None):
     return env
 
 
-def run(cmd, timeout=30, env=None):
+def result(cmd, timeout=30, env=None):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=parse_env(env)).stdout
-    except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError):
-        return ""
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=parse_env(env))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"таймаут {timeout} с")
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def checked(cmd, timeout=30, env=None):
+    proc = result(cmd, timeout, env)
+    if proc.returncode:
+        reason = "таймаут" if proc.returncode == 124 else f"код {proc.returncode}"
+        raise OSError(f"{os.path.basename(cmd[0])} · {reason}")
+    return proc.stdout
+
+
+def run(cmd, timeout=30, env=None):
+    return result(cmd, timeout, env).stdout
+
+
+def apple_updates():
+    proc = result(["softwareupdate", "--list"], timeout=120)
+    output = proc.stdout + "\n" + proc.stderr
+    items = re.findall(r"Title: ([^,\n]+), Version: ([^,\n]+),([^\n]*)", output)
+    if proc.returncode or (not items and "No new software available" not in output):
+        raise OSError("проверить обновления macOS не удалось" + (" (таймаут)" if proc.returncode == 124 else ""))
+    return [(t.strip(), v.strip(), "Action: restart" in extra) for t, v, extra in items]
+
+
+def brew_check(*args):
+    return checked(["brew", *args], env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1"), timeout=120)
+
+
+def clean_options(args, *extra):
+    unknown = set(args) - {"-n", "--dry-run", "-y", "--yes", *extra}
+    if unknown:
+        sys.exit("Неизвестные параметры очистки · " + ", ".join(sorted(unknown)))
+    dry = has_flag(args, "-n", "--dry-run")
+    if dry and has_flag(args, "-y", "--yes"):
+        sys.exit("Предпросмотр несовместим с -y. Ничего не изменено.")
+    return dry
 
 
 PS_BLOCKED = ("Список процессов прочитать не удалось: запуск ps и top запрещен (песочница proxy-сессии Claude Code "
@@ -180,22 +217,30 @@ def projects_dir():
 DEV = projects_dir()
 
 
-def projects():
+def projects(include_worktrees=False):
     if not os.path.isdir(DEV):
         return []
-    return sorted(os.path.join(DEV, d) for d in os.listdir(DEV)
-                  if os.path.isdir(os.path.join(DEV, d, ".git")))
+    found = []
+    for name in sorted(os.listdir(DEV)):
+        path = os.path.join(DEV, name)
+        git = os.path.join(path, ".git")
+        if not os.path.islink(path) and os.path.isdir(git):
+            found.append(path)
+        elif include_worktrees and os.path.isfile(git) and not os.path.islink(path):
+            if run(["git", "-C", path, "rev-parse", "--is-inside-work-tree"]).strip() == "true":
+                found.append(path)
+    return found
 
 
 def gradle_versions_in_use():
     used = {}
-    for proj in projects():
+    for proj in projects(include_worktrees=True):
         props = os.path.join(proj, "gradle", "wrapper", "gradle-wrapper.properties")
         try:
             text = open(props, encoding="utf-8").read()
         except OSError:
             continue
-        m = re.search(r"gradle-([\d.]+)-(bin|all)\.zip", text)
+        m = re.search(r"gradle-([\d.]+(?:-[\w.]+)?)-(bin|all)\.zip", text)
         if m:
             used.setdefault(m.group(1), []).append(os.path.basename(proj))
     return used
@@ -226,7 +271,7 @@ def kotlin_version_of(proj):
 
 def kotlin_versions_in_use():
     used = {}
-    for proj in projects():
+    for proj in projects(include_worktrees=True):
         info = kotlin_version_of(proj)
         if info:
             used.setdefault(info[0], []).append(os.path.basename(proj))
@@ -254,9 +299,10 @@ def konan_unused(used):
     props = ""
     for p in keep:
         try:
-            props += open(os.path.join(p, "konan", "konan.properties"), encoding="utf-8", errors="replace").read()
+            with open(os.path.join(p, "konan", "konan.properties"), encoding="utf-8", errors="replace") as stream:
+                props += stream.read()
         except OSError:
-            pass
+            return old, []
     if not props:
         return old, []
     deps = [d for d in glob.glob(os.path.join(KONAN, "dependencies", "*"))
@@ -341,17 +387,8 @@ def gradle_build_dirs(project):
     pg = os.path.join(project, ".gradle")
     if os.path.isdir(pg):
         found.append(pg)
-    return found
-
-
-def remove_under_home(path):
-    import shutil as _shutil
-    if not path.startswith(HOME + os.sep) or path.rstrip("/") == HOME:
-        return
-    if os.path.islink(path) or os.path.isfile(path):
-        os.unlink(path)
-    else:
-        _shutil.rmtree(path, ignore_errors=True)
+    from disktools import ignored_output
+    return [p for p in found if ignored_output(project, p)]
 
 
 def adb_path():
@@ -397,8 +434,10 @@ def find_apps(query):
 def login_path():
     """PATH, как в новой вкладке Терминала: login и interactive zsh."""
     env = {"HOME": HOME, "TERM": "xterm", "SHELL": "/bin/zsh"}
-    out = run(["/bin/zsh", "-l", "-i", "-c", "echo $PATH"], timeout=20, env=env).strip().splitlines()
-    return out[-1].split(":") if out else []
+    # Shell integration can print control sequences before and after the command.
+    out = run(["/bin/zsh", "-l", "-i", "-c", r"""builtin printf '\0%s\0' "$PATH" """], timeout=20, env=env)
+    fields = out.split("\0")
+    return fields[-2].split(":") if len(fields) >= 3 and fields[-2] else []
 
 
 def git_versions():
@@ -453,7 +492,7 @@ TOOLS = ("org.swift.", "com.firebase.", "com.google.Keystone", "com.google.Googl
          "com.microsoft.autoupdate", "org.cocoapods", "com.github.", "org.python.", "org.nodejs.", "com.docker.",
          "com.jetbrains.toolbox", "io.flutter.", "com.crashlytics.", "org.gradle.", "org.jetbrains.kotlin")
 RECENT_DAYS = 7
-ORPHAN_DIRS = ("Caches", "Containers", "Group Containers", "Application Support", "HTTPStorages", "WebKit",
+ORPHAN_DIRS = ("Caches", "Containers", "Application Support", "HTTPStorages", "WebKit",
                "Saved Application State", "Application Scripts", "Logs")
 
 
@@ -465,18 +504,17 @@ def strip(name):
 
 
 def last_change(path):
-    """Самое свежее изменение внутри (не глубже 3 уровней, чтобы не тормозить)."""
-    newest = os.path.getmtime(path) if os.path.exists(path) else 0
-    base = path.rstrip("/").count("/")
-    for root, dirs, files in os.walk(path):
-        if root.count("/") - base >= 3:
-            dirs[:] = []
-        for f in files:
-            try:
-                newest = max(newest, os.path.getmtime(os.path.join(root, f)))
-            except OSError:
-                pass
-    return newest
+    def failed(err):
+        raise err
+
+    try:
+        newest = os.lstat(path).st_mtime
+        for root, dirs, files in os.walk(path, onerror=failed):
+            for name in dirs + files:
+                newest = max(newest, os.lstat(os.path.join(root, name)).st_mtime)
+        return newest
+    except OSError:
+        return float("inf")
 
 
 def installed_ids():

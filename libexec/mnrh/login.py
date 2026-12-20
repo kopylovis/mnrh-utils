@@ -8,7 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import BAD, HOME, OK, WARN, has_flag, paint, run, settings_path, tilde
+from mnrhlib import checked, BAD, HOME, OK, WARN, has_flag, paint, run, settings_path, tilde
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "off")):
@@ -81,8 +81,8 @@ def running_labels():
     return pids
 
 
-def login_items():
-    out = run(["osascript", "-e", 'tell application "System Events" to get {name, path} of every login item'],
+def login_items(strict=False):
+    out = (checked if strict else run)(["osascript", "-e", 'tell application "System Events" to get {name, path} of every login item'],
               timeout=15).strip()
     if not out:
         return []
@@ -144,9 +144,12 @@ def off():
     if not target:
         sys.exit("mnrh login off <имя или label>")
     low = target.lower()
-    for name, _ in login_items():
+    for name, _ in login_items(strict=True):
         if name.lower() == low:
-            run(["osascript", "-e", f'tell application "System Events" to delete login item "{name}"'])
+            checked(["osascript", "-e", 'on run argv', "-e",
+                     'tell application "System Events" to delete login item (item 1 of argv)', "-e", "end run", name])
+            if any(n.lower() == low for n, _ in login_items(strict=True)):
+                sys.exit("Элемент остался в списке входа.")
             print(f"{OK} «{name}» больше не открывается при входе.")
             return
     for title, folder, domain, needs_root in PLACES:
@@ -159,12 +162,19 @@ def off():
                 print(f"{WARN} {label} — служба для всей системы, нужен sudo. Выполни в Терминале:")
                 print(f"  sudo launchctl bootout {domain}/{label}; sudo mv '{path}' ~/.Trash/")
                 return
-            run(["launchctl", "bootout", f"{domain}/{label}"])
+            checked(["launchctl", "bootout", f"{domain}/{label}"])
+            if any(line.split()[-1:] == [label] for line in checked(["launchctl", "list"]).splitlines()):
+                sys.exit("Служба осталась загруженной.")
             dest = os.path.join(HOME, ".Trash", os.path.basename(path))
+            if os.path.lexists(dest):
+                dest += f".{os.getpid()}"
             shutil.move(path, dest)
             print(f"{OK} {label} остановлен и убран из автозапуска (файл в Корзине).")
             return
     sys.exit(f"Не нашёл «{target}» ни среди объектов входа, ни среди служб: mnrh login status")
 
 
-off() if args[:1] == ["off"] else status()
+try:
+    off() if args[:1] == ["off"] else status()
+except OSError as err:
+    sys.exit(f"Сбой управления автозапуском · {err}")

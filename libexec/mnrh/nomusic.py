@@ -1,3 +1,4 @@
+import re
 import json
 import os
 import shutil
@@ -160,7 +161,11 @@ def remove():
 
 
 def pause():
-    minutes = int(args[1]) if len(args) > 1 and args[1].isdigit() else 30
+    if len(args) > 2 or (len(args) == 2 and not re.fullmatch(r"[0-9]{1,6}", args[1])):
+        sys.exit("Укажи длительность паузы целым числом минут.")
+    minutes = int(args[1]) if len(args) == 2 else 30
+    if not minutes:
+        sys.exit("Для отмены паузы используй mnrh nomusic resume.")
     until = time.time() + minutes * 60
     write_conf(paused_until=until)
     print(f"{OK} Music не трогаю до {datetime.fromtimestamp(until):%H:%M}. Раньше: mnrh nomusic resume")

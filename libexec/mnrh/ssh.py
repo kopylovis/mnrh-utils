@@ -348,9 +348,16 @@ def switch_remotes(login, host):
     if not confirm("Перевести их на SSH?", assume_yes):
         print("Оставил как есть.")
         return
+    changed = 0
     for proj, url in todo:
-        subprocess.run(["git", "-C", proj, "remote", "set-url", "origin", url])
-    print(f"{OK} Переведено: {len(todo)}")
+        code, _ = sh(["git", "-C", proj, "remote", "set-url", "origin", url])
+        if not code and run(["git", "-C", proj, "remote", "get-url", "origin"]).strip() == url:
+            changed += 1
+        else:
+            print(f"{BAD} Не удалось подтвердить origin · {os.path.basename(proj)}")
+    print(f"Переведено {changed} из {len(todo)}")
+    if changed != len(todo):
+        sys.exit(1)
 
 
 ST_IDS = ("com.torusknot.SourceTreeNotMAS", "com.torusknot.SourceTree")
@@ -611,7 +618,7 @@ def setup():
             subprocess.run(["gh", "config", "set", "git_protocol", "ssh", "-h", "github.com"], capture_output=True)
         switch_remotes(login, host)
     elif uploaded:
-        print(f"{BAD} git@{host} входит как {who or 'никто'}, а не {login}. mnrh ssh status покажет подробности.")
+        sys.exit(f"{BAD} git@{host} входит как {who or 'никто'}, а не {login}. mnrh ssh status покажет подробности.")
     else:
         print(f"Пропускаю, пока ключа нет в {P['title']}.")
 
