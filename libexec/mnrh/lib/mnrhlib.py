@@ -2,9 +2,9 @@ import glob
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 
 HOME = os.path.expanduser("~")
 TTY = sys.stdout.isatty()
@@ -67,8 +67,7 @@ def clean_options(args, *extra):
 
 PS_BLOCKED = ("Список процессов прочитать не удалось: запуск ps и top запрещен (песочница proxy-сессии Claude Code "
               "или нет прав).")
-PS_BLOCKED_HINT = ("Демоны, сироты и сессии отсюда не видны и не остановятся. Запусти команду в обычном терминале, "
-                   "а из proxy-сессии через agentmeister host-run.")
+PS_BLOCKED_HINT = "Демоны, сироты и сессии отсюда не видны и не остановятся. Запусти команду в обычном терминале."
 
 
 def ps_allowed():
@@ -163,50 +162,48 @@ def settings_path(*keys):
 
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "mnrh", "config")
 DEFAULT_DEV = os.path.join(HOME, "Developer")
-TOSSLING_PATHS = tuple(os.path.join(d, name) for name in ("tossling", "tossy")
-                    for d in ("/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".local", "bin")))
+CONFIG_KEYS = {"projects", "icons", "scroll_mouse", "scroll_trackpad", "scroll_step"}
 
 
-def tossling_path():
-    for name in ("tossling", "tossy"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return next((p for p in TOSSLING_PATHS if os.access(p, os.X_OK)), None)
+def shared_config():
+    legacy = os.path.join(os.path.dirname(os.path.dirname(CONFIG)), "agentmeister", "config")
+    return os.path.islink(CONFIG) and os.path.realpath(CONFIG) == os.path.realpath(legacy)
 
 
-AGENTMEISTER_PATHS = tuple(os.path.join(d, "agentmeister")
-                           for d in ("/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".local", "bin")))
-
-
-def agentmeister_path():
-    """Путь к agentmeister: mnrh agentmeister, todo и shot передают ему все аргументы."""
-    forced = os.environ.get("MNRH_AGENTMEISTER")
-    if forced is not None:
-        return forced if os.access(forced, os.X_OK) else None
-    return shutil.which("agentmeister") or next((p for p in AGENTMEISTER_PATHS if os.access(p, os.X_OK)), None)
-
-
-def read_config():
+def read_config(*, strict=False):
     conf = {}
+    shared = shared_config()
     try:
-        with open(CONFIG) as f:
+        with open(CONFIG, encoding="utf-8") as f:
             for line in f:
                 key, sep, value = line.strip().partition("=")
-                if sep:
-                    conf[key.strip()] = value.strip()
-    except OSError:
+                key = key.strip()
+                if sep and (not shared or key in CONFIG_KEYS):
+                    conf[key] = value.strip()
+    except FileNotFoundError:
         pass
+    except OSError:
+        if strict:
+            raise
     return conf
 
 
 def write_config(**values):
-    conf = read_config()
+    # Заменяем старую общую ссылку локальным файлом. Свои ссылки на dotfiles сохраняем.
+    dest = CONFIG if shared_config() else os.path.realpath(CONFIG)
+    conf = read_config(strict=True)
     conf.update(values)
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "w") as f:
-        for key, value in conf.items():
-            f.write(f"{key}={value}\n")
+    folder = os.path.dirname(dest)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for key, value in conf.items():
+                f.write(f"{key}={value}\n")
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def projects_dir():
@@ -457,31 +454,6 @@ def git_versions():
             found.append((path, m.group(1)))
     return found
 
-
-def project_root(cwd=None):
-    cwd = os.path.abspath(cwd or os.getcwd())
-    out = run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], timeout=5).strip()
-    return out or cwd
-
-
-def find_project(query=None, cwd=None):
-    if not query:
-        return project_root(cwd), None
-    if query in ("~", "root", "home"):
-        return HOME, None
-    path = os.path.abspath(os.path.expanduser(query))
-    if os.path.isdir(path) and ("/" in query or query.startswith(("~", "."))):
-        return project_root(path), None
-    root = projects_dir()
-    names = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and not d.startswith(".")) \
-        if os.path.isdir(root) else []
-    hits = [d for d in names if d.lower() == query.lower()] or \
-        [d for d in names if d.lower().startswith(query.lower())]
-    if len(hits) == 1:
-        return os.path.join(root, hits[0]), None
-    if hits:
-        return None, f"«{query}» подходит к нескольким проектам: {', '.join(hits)}"
-    return None, f"проекта «{query}» нет в {tilde(root)}"
 
 
 # Остатки удаленных приложений в ~/Library: mnrh uninstall --orphans и mnrh disk.

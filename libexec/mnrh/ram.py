@@ -748,7 +748,7 @@ def stop(chosen):
     return 1 if errors else 0
 
 
-def clean(audit_only=False, list_only=False):
+def clean(audit_only=False):
     keys = set() if audit_only else wanted_keys()
     rows = collect(sample=True)
     if not rows:
@@ -758,13 +758,6 @@ def clean(audit_only=False, list_only=False):
     targets = find_targets(rows)
     if audit_only:
         audit(rows, targets)
-        return 0
-    if list_only:
-        daemons = [t for t in targets if t["key"].split("-")[0] in ("gradle", "kotlin")]
-        if daemons:
-            show_plan(daemons)
-        else:
-            print("Нет доступных демонов. Активные сборки защищены.")
         return 0
     if any(t["key"].endswith("-busy") and t["key"][:-5] in keys and t["key"] not in keys for t in targets):
         print("Занятые или недавно запущенные демоны пропущены. Подробности · mnrh ram audit")

@@ -15,8 +15,7 @@ with tempfile.TemporaryDirectory(prefix="mnrh-tests-") as directory:
     env = dict(os.environ, HOME=str(home), MNRH_PROJECTS=str(dev), ANDROID_HOME=str(sdk),
                ANDROID_SDK_ROOT=str(sdk), HOMEBREW_NO_AUTO_UPDATE="1", PYTHONDONTWRITEBYTECODE="1",
                PYTHONPYCACHEPREFIX=str(home / "pycache"), XDG_CONFIG_HOME=str(home / ".config"),
-               XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(home / ".state"),
-               MNRH_AGENTMEISTER="/nonexistent")
+               XDG_CACHE_HOME=str(home / ".cache"), XDG_STATE_HOME=str(home / ".state"))
     subprocess.run(["git", "init", "-q", str(project)], env=env, check=True)
     (project / "gradle/libs.versions.toml").write_text('kotlin = "1.9.0"\n')
     (project / "gradle/wrapper/gradle-wrapper.properties").write_text(
