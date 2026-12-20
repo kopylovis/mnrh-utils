@@ -11,6 +11,38 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from typing import NamedTuple, Optional
+
+from mnrhlib import result
+
+
+VOLUME = "/System/Volumes/Data"
+_CAPACITY = """
+ObjC.import("Foundation")
+function run(args) {
+    const url = $.NSURL.fileURLWithPath(args[0])
+    const bytes = Ref()
+    if (url.getResourceValueForKeyError(bytes, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null))
+        return ObjC.unwrap(bytes[0])
+}
+"""
+
+
+class Space(NamedTuple):
+    total: int
+    free: int
+    available: Optional[int]
+
+
+def measure():
+    # macOS includes space it can reclaim for user-requested writes in this estimate.
+    proc = result(["/usr/bin/osascript", "-l", "JavaScript", "-e", _CAPACITY, VOLUME], timeout=5)
+    usage = shutil.disk_usage(VOLUME)
+    raw = proc.stdout.strip()
+    available = int(raw) if not proc.returncode and re.fullmatch(r"[0-9]{1,20}", raw) else None
+    if available is not None and available > usage.total:
+        available = None
+    return Space(usage.total, usage.free, available)
 
 
 def gb(size):
@@ -19,12 +51,29 @@ def gb(size):
     return f"{size / 1e9:.2f} ГБ"
 
 
+def available_text(space):
+    return gb(space.available) if space.available is not None else "нет оценки"
+
+
+def space_status(space):
+    return (f"Свободно сейчас  {gb(space.free)} из {gb(space.total)}\n"
+            f"Доступно для записи по оценке macOS  {available_text(space)}")
+
+
+def change(start, end):
+    if start is None or end is None:
+        return "нет данных"
+    delta = end - start
+    return ("+" if delta > 0 else "") + gb(delta)
+
+
 def space_report(before, after):
-    delta = after.free - before.free
-    change = ("+" if delta > 0 else "") + gb(delta)
     return (f"Было свободно  {gb(before.free)} из {gb(before.total)}\n"
             f"Стало свободно {gb(after.free)} из {gb(after.total)}\n"
-            f"Изменение свободного места  {change}")
+            f"Изменение свободного места  {change(before.free, after.free)}\n"
+            f"Доступно для записи по оценке macOS\n"
+            f"  Было {available_text(before)}  →  стало {available_text(after)}"
+            f"  ·  изменение {change(before.available, after.available)}")
 
 
 def under(path, base):

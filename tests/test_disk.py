@@ -7,13 +7,13 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libexec/mnrh"))
 import disk
 import disktools as dt
 import mnrhlib
+import snapshots
 
 
 class DiskTest(unittest.TestCase):
@@ -23,6 +23,12 @@ class DiskTest(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.dev = self.root / "Developer"
         self.dev.mkdir()
+        self.local = patch.object(snapshots, "local_snapshots", return_value=[])
+        self.local.start()
+        self.addCleanup(self.local.stop)
+        capacity = patch.object(dt, "measure", return_value=dt.Space(500_000_000_000, 10_000_000_000, None))
+        self.capacity = capacity.start()
+        self.addCleanup(capacity.stop)
         for module, settings in [(disk, dict(HOME=str(self.root), DEV=str(self.dev), L=str(self.root / "Library"),
                                             busy={}, items=[], covered=set(), group_hints={}, TO_TRASH=set(),
                                             audit=False)),
@@ -112,8 +118,9 @@ class DiskTest(unittest.TestCase):
                            group="downloads", action=lambda: disk.to_trash(str(trash)))]
         disk.busy[id(items[1])] = True
         out = io.StringIO()
-        sizes = [SimpleNamespace(total=500000000000, free=n) for n in (10000000000, 11000000000)]
-        with redirect_stdout(out), patch.object(disk.shutil, "disk_usage", side_effect=sizes):
+        self.capacity.side_effect = [dt.Space(500_000_000_000, 10_000_000_000, 62_000_000_000),
+                                     dt.Space(500_000_000_000, 11_000_000_000, 64_500_000_000)]
+        with redirect_stdout(out):
             pending = disk.plan(items)
             self.assertTrue(data.exists())
             self.assertEqual(disk.run_cleanup(pending), 0)
@@ -121,8 +128,24 @@ class DiskTest(unittest.TestCase):
         self.assertTrue(keep.exists())
         self.assertTrue((self.root / ".Trash/item").exists())
         for text in ("Всего к удалению  0.01 ГБ", "в Корзину  2.00 ГБ", "10.00 ГБ из 500.00 ГБ",
-                     "11.00 ГБ из 500.00 ГБ", "+1.00 ГБ"):
+                     "11.00 ГБ из 500.00 ГБ", "+1.00 ГБ", "62.00 ГБ", "64.50 ГБ", "+2.50 ГБ"):
             self.assertIn(text, out.getvalue())
+
+    def test_cleanup_warns_about_retained_paths(self):
+        path = self.write("cache/remove")
+        item = disk.Item(disk.SAFE, "cache", [str(path)], size=6000000)
+        snap = snapshots.Snapshot("fixture", "test", "01.01.2026 15:30:00", True)
+        out = io.StringIO()
+        with patch.object(snapshots, "local_snapshots", return_value=[snap]), \
+                patch.object(snapshots, "matching_snapshot", return_value=snap) as match, \
+                patch.object(snapshots, "delete_one") as delete, redirect_stdout(out):
+            self.assertEqual(disk.run_cleanup(disk.plan([item])), 0)
+            match.assert_called_once_with([snap], [str(path)])
+            delete.assert_not_called()
+        self.assertFalse(path.exists())
+        self.assertIn("удерживать блоки", out.getvalue())
+        self.assertIn(snap.date, out.getvalue())
+        self.assertIn("нет оценки", out.getvalue())
 
     def test_clean_y_only_marked_safe(self):
         cache = self.write("cache/item")
