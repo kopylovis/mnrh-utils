@@ -5,14 +5,14 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import DEV, OK, WARN, BAD, has_flag, paint, run, tilde
+from mnrhlib import checked, DEV, OK, WARN, BAD, has_flag, paint, run, tilde
 
 args = sys.argv[1:]
-if has_flag(args, "-h", "--help") or (args and args[0] not in ("kill", "-a", "--all")):
+if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "kill", "-a", "--all")):
     print("mnrh ports              кто слушает TCP-порты: процесс, проект, с какого времени")
     print("mnrh ports -a           вместе с системными (AirPlay, Handoff и т. п.)")
-    print("mnrh ports kill 8080    остановить того, кто занял порт (сначала вежливо, через 3 с — -9)")
-    print("mnrh ports kill 8080 5037 -f   и системные процессы тоже")
+    print("mnrh ports kill 8080    остановить того, кто занял порт (SIGTERM)")
+    print("mnrh ports kill 8080 5037 -f   разрешить системные и SIGKILL через 3 с")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 
 SYSTEM = {"ControlCenter": "приёмник AirPlay", "rapportd": "Handoff и Continuity",
@@ -48,7 +48,7 @@ def describe(cmd, name):
 def listeners():
     found = {}
     pid = cmd = None
-    for line in run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=30).splitlines():
+    for line in checked(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=30).splitlines():
         tag, value = line[:1], line[1:]
         if tag == "p":
             pid = int(value)
@@ -132,38 +132,66 @@ def alive(pid):
         return True
 
 
+def identity(pid):
+    info = checked(["ps", "-p", str(pid), "-o", "uid=,lstart=,comm="]).strip()
+    if not info or info.split()[0] != str(os.getuid()):
+        raise OSError("не удалось подтвердить владельца процесса")
+    return info
+
+
+def owns(entry):
+    return any((e["port"], e["pid"], e["name"]) == (entry["port"], entry["pid"], entry["name"])
+               for e in listeners())
+
+
+def stop_owner(entry, force):
+    pid = entry["pid"]
+    if entry["name"] in SYSTEM and not force:
+        raise OSError("системный процесс, требуется -f")
+    initial = identity(pid)
+    for sig in ([signal.SIGTERM, signal.SIGKILL] if force else [signal.SIGTERM]):
+        if not owns(entry):
+            return
+        if initial != identity(pid):
+            raise OSError("владелец порта изменился")
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+        for _ in range(30):
+            if not alive(pid):
+                return
+            time.sleep(0.1)
+    if owns(entry):
+        raise OSError("процесс продолжает слушать порт")
+
+
 def kill():
-    ports = [int(a) for a in args[1:] if a.isdigit()]
-    if not ports:
-        sys.exit("mnrh ports kill <порт> [порт...]")
+    ports = [a for a in args[1:] if a not in ("-f", "--force")]
+    if not ports or any(not re.fullmatch("[0-9]{1,5}", a) or not 1 <= int(a) <= 65535 for a in ports):
+        sys.exit("mnrh ports kill <порт> [порт...] [-f]")
     force = has_flag(args, "-f", "--force")
-    rows = listeners()
-    for port in ports:
-        owners = [e for e in rows if e["port"] == port]
+    failed = False
+    for port in dict.fromkeys(map(int, ports)):
+        owners = [e for e in listeners() if e["port"] == port]
         if not owners:
-            print(f"{port}: никто не слушает")
+            print(f"{port} · никто не слушает")
             continue
-        for e in owners:
-            if e["name"] in SYSTEM and not force:
-                print(f"{BAD} {port}: это {SYSTEM[e['name']]} ({e['name']}), системный процесс. Если точно нужно: -f")
-                continue
-            name = describe(proc_info(e["pid"])[1], e["name"])
+        for entry in owners:
             try:
-                os.kill(e["pid"], signal.SIGTERM)
-            except PermissionError:
-                print(f"{BAD} {port}: {name} (pid {e['pid']}) чужой, нужен sudo")
-                continue
-            except ProcessLookupError:
-                pass
-            for _ in range(30):
-                if not alive(e["pid"]):
-                    break
-                time.sleep(0.1)
-            else:
-                os.kill(e["pid"], signal.SIGKILL)
-                time.sleep(0.3)
-            print(f"{OK} {port}: остановлен {name} (pid {e['pid']})" if not alive(e["pid"])
-                  else f"{BAD} {port}: {name} (pid {e['pid']}) не остановился")
+                stop_owner(entry, force)
+            except OSError as err:
+                failed = True
+                print(f"{BAD} {port} · {err}")
+        if any(e["port"] == port for e in listeners()):
+            failed = True
+            print(f"{BAD} {port} · порт занят")
+        else:
+            print(f"{OK} {port} · порт освобождён")
+    return int(failed)
 
 
-kill() if args and args[0] == "kill" else status()
+try:
+    sys.exit(kill() if args and args[0] == "kill" else status())
+except OSError as err:
+    sys.exit(f"Проверить порты не удалось · {err}")

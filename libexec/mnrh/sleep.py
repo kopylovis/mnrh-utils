@@ -15,7 +15,7 @@ if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "fix", 
     print("mnrh sleep status что сейчас не даёт Mac уснуть и когда он засыпал и просыпался")
     print("mnrh sleep -a     показать и служебные блокировки macOS (дисплей включён, активность ввода)")
     print("mnrh sleep fix    снять зависшие caffeinate: те, чья программа уже закрыта")
-    print("mnrh sleep lid    сон с закрытой крышкой в caffeinate-сессиях Claude (setup, remove, off)")
+    print("mnrh sleep lid    сон с закрытой крышкой в caffeinate-сессиях агентов (setup, remove, off)")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 show_all = has_flag(args, "-a", "--all")
 
@@ -162,20 +162,31 @@ def status():
 
 
 def fix():
-    if lid.disabled() and not lid.watcher_pid() and not lid.sessions() and lid.ready():
-        lid.set_disabled(False)
-        print("Крышка снова усыпляет Mac: сторожа не было, а pmset disablesleep остался включён.")
+    if not run(["ps", "-p", str(os.getpid()), "-o", "pid="]).strip():
+        sys.exit("Не удалось проверить процессы. Ничего не остановлено.")
     stale = [a["pid"] for a in assertions() if a["proc"] == "caffeinate" and explain(a)[2]]
     stale = sorted(set(stale))
     if not stale:
         print("Зависших caffeinate нет. Остальные блокировки — у живых программ: mnrh sleep status")
         return
+    failed = []
     for pid in stale:
         try:
+            current = ps(pid)
+            if not current:
+                continue
+            if (not re.match(r"^(?:.*/)?caffeinate(?: |$)", current["command"])
+                    or not any(a["pid"] == pid and a["proc"] == "caffeinate" and explain(a)[2] for a in assertions())):
+                failed.append(pid)
+                continue
             os.kill(pid, signal.SIGTERM)
         except OSError:
-            pass
-    print(f"Сняты зависшие caffeinate: {', '.join(map(str, stale))}")
+            failed.append(pid)
+    import time
+    time.sleep(0.3)
+    if failed or any(ps(pid) for pid in stale):
+        sys.exit("Не удалось подтвердить остановку всех caffeinate.")
+    print(f"Сняты зависшие caffeinate · {', '.join(map(str, stale))}")
 
 
 fix() if args and args[0] == "fix" else status()

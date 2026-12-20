@@ -6,7 +6,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import OK, BAD, WARN, adb_path, has_flag, process_commands, run, settings_name, settings_path
+from mnrhlib import checked, OK, BAD, WARN, adb_path, has_flag, process_commands, run, settings_name, settings_path
 from swiftagent import SwiftAgent
 
 args = sys.argv[1:]
@@ -42,13 +42,8 @@ def restart(name, found):
             break
         time.sleep(0.25)
     else:
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        time.sleep(0.5)
-    run(["open", "-a", found[0][1]])
+        return False
+    checked(["open", "-a", found[0][1]])
     for _ in range(20):
         if app_pids(name):
             return True
@@ -60,7 +55,8 @@ def scroll():
     helper = SwiftAgent("scroll", "mnrh Scroll", "com.mnrh.scroll", service_args=[])
     agent = helper.loaded()
     if agent:
-        helper.restart()
+        if not helper.restart():
+            sys.exit("Не удалось перезапустить mnrh scroll.")
         print("mnrh scroll перезапущен. Состояние: mnrh scroll status")
     running = [(name, found) for name in SCROLL_APPS if (found := app_pids(name))]
     if agent and not running:
@@ -76,7 +72,7 @@ def scroll():
             print(f"{name} перезапущен. Прокрутка тачпада должна вернуться в норму.")
         else:
             ok = False
-            print(f"{name} остановлен, но не запустился снова. Открой его вручную: open -a \"{name}\"")
+            print(f"{name} не подтвердил перезапуск. Проверь вручную: open -a \"{name}\"")
     return 0 if ok else 1
 
 
@@ -89,10 +85,20 @@ def sudo(cmd):
 
 
 def restart_process(*names):
-    running = [n for n in names if run(["pgrep", "-x", n]).strip()]
-    for n in running:
-        run(["killall", n])
-    return running
+    running = {n: set(run(["pgrep", "-x", n]).split()) for n in names}
+    running = {n: ids for n, ids in running.items() if ids}
+    if not running:
+        raise OSError("нет запущенных процессов · " + ", ".join(names))
+    for n, old in running.items():
+        checked(["killall", n])
+        for _ in range(25):
+            time.sleep(0.2)
+            fresh = set(run(["pgrep", "-x", n]).split())
+            if fresh and fresh.isdisjoint(old):
+                break
+        else:
+            raise OSError(f"не удалось подтвердить перезапуск {n}")
+    return list(running)
 
 
 def dock():
@@ -117,9 +123,20 @@ def wifi():
         print(f"{BAD} Wi-Fi не найден.")
         return 1
     dev = m.group(1)
-    run(["networksetup", "-setairportpower", dev, "off"])
-    time.sleep(2)
-    run(["networksetup", "-setairportpower", dev, "on"])
+    def power():
+        return checked(["networksetup", "-getairportpower", dev]).strip().rsplit(" ", 1)[-1].lower()
+
+    if power() != "on":
+        raise OSError("Wi-Fi выключен или состояние неизвестно. Ничего не менял.")
+    try:
+        checked(["networksetup", "-setairportpower", dev, "off"])
+        time.sleep(2)
+        if power() != "off":
+            raise OSError("не удалось выключить Wi-Fi")
+    finally:
+        checked(["networksetup", "-setairportpower", dev, "on"])
+        if power() != "on":
+            raise OSError("проверь Wi-Fi, включение не подтверждено")
     for _ in range(20):
         time.sleep(1)
         if re.search(r"inet \d", run(["ifconfig", dev])):
@@ -130,10 +147,10 @@ def wifi():
 
 
 def sim():
-    run(["xcrun", "simctl", "shutdown", "all"], timeout=120)
-    run(["killall", "-9", "com.apple.CoreSimulator.CoreSimulatorService"])
+    checked(["xcrun", "simctl", "shutdown", "all"], timeout=120)
+    checked(["killall", "com.apple.CoreSimulator.CoreSimulatorService"])
     time.sleep(2)
-    ok = run(["xcrun", "simctl", "list", "devices", "-j"], timeout=60).strip().startswith("{")
+    ok = checked(["xcrun", "simctl", "list", "devices", "-j"], timeout=60).strip().startswith("{")
     print(f"{OK} Служба симуляторов перезапущена, simctl отвечает." if ok
           else f"{BAD} simctl не отвечает. Помогает перезапуск Xcode или Mac.")
     return 0 if ok else 1
@@ -144,9 +161,12 @@ def adb():
     if not path:
         print(f"{BAD} adb не найден (Android SDK: ~/Library/Android/sdk).")
         return 1
-    run([path, "kill-server"])
-    run([path, "start-server"], timeout=60)
-    devices = [l for l in run([path, "devices"]).splitlines()[1:] if l.strip()]
+    checked([path, "kill-server"])
+    checked([path, "start-server"], timeout=60)
+    lines = checked([path, "devices"]).splitlines()
+    if not lines or "List of devices attached" not in lines[0]:
+        raise OSError("не удалось прочитать список adb")
+    devices = [line for line in lines[1:] if len(line.split()) >= 2]
     print(f"{OK} adb перезапущен. Устройств: {len(devices)}")
     for line in devices:
         serial, state = line.split()[:2]
@@ -194,4 +214,7 @@ if not args or has_flag(args, "-h", "--help") or args[0] not in FIXES:
     for name, (desc, _) in FIXES.items():
         print(f"mnrh fix {name:<8} {desc}")
     sys.exit(0 if not args or has_flag(args, "-h", "--help") else 2)
-sys.exit(FIXES[args[0]][1]() or 0)
+try:
+    sys.exit(FIXES[args[0]][1]() or 0)
+except OSError as err:
+    sys.exit(f"Не удалось выполнить · {err}")

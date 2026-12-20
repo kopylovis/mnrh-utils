@@ -8,8 +8,10 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (BAD, HOME, OK, agp_of, android_sdk, confirm, du_bytes, has_flag, human, paint, projects,
-                     remove_under_home, tilde, version_key)
+from mnrhlib import (BAD, HOME, OK, agp_of, android_sdk, clean_options, confirm, du_bytes, has_flag, human, paint, projects,
+                     tilde, version_key)
+
+from project_update import guarded, scope
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "clean", "--check", "update")):
@@ -19,7 +21,7 @@ if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "clean"
     print("mnrh build-tools update        поднять buildToolsVersion в проектах, где он прописан: выбрать в списке")
     print("mnrh build-tools update <проект>… -y   без вопросов; --all — все отстающие; --version 37.0.0 — своя версия")
     print("mnrh build-tools clean         удалить build-tools, которые не нужны ни одному проекту")
-    print("                               без терминала нужен -y")
+    print("                               -n для предпросмотра, без терминала для удаления нужен -y")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 assume_yes = has_flag(args, "-y", "--yes")
 SDK = android_sdk()
@@ -39,12 +41,16 @@ def sizes(paths):
 def installed():
     if not SDK:
         return {}
-    return {os.path.basename(p): p for p in glob.glob(os.path.join(SDK, "build-tools", "*")) if os.path.isdir(p)}
+    return {os.path.basename(p): p for p in glob.glob(os.path.join(SDK, "build-tools", "*"))
+            if os.path.isdir(p) and re.fullmatch(r"\d+\.\d+\.\d+(?:-rc\d+)?", os.path.basename(p))}
 
 
-def scripts(proj, depth=4):
-    for root, dirs, files in os.walk(proj):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS] if root.count(os.sep) - proj.count(os.sep) < depth else []
+def scripts(proj):
+    def failed(err):
+        raise err
+
+    for root, dirs, files in os.walk(proj, onerror=failed):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for f in files:
             if f.endswith((".gradle.kts", ".gradle")):
                 yield os.path.join(root, f)
@@ -63,10 +69,12 @@ def agp_default(agp):
                     data = z.read("com/android/builder/core/ToolsRevisionUtils.class")
             except (OSError, KeyError, zipfile.BadZipFile):
                 continue
-            m = re.search(rb"(\d+\.\d+\.\d+)", data)
-            if m:
-                found = m.group(1).decode()
-                break
+            versions = {v for length, v in re.findall(rb"\x01\x00(.)(\d{2,3}\.\d+\.\d+)(?![\d.-])", data)
+                        if length[0] == len(v)}
+            if len(versions) != 1:
+                continue
+            found = versions.pop().decode()
+            break
         _defaults[agp] = found
     return _defaults[agp]
 
@@ -80,41 +88,43 @@ def usage(proj):
         m = TOML_PIN.search(open(toml, encoding="utf-8").read())
         if m:
             pins.append((m.group(2), toml, TOML_PIN))
-    except OSError:
+    except FileNotFoundError:
         pass
     for path in scripts(proj):
-        try:
-            text = open(path, encoding="utf-8").read()
-        except OSError:
-            continue
-        m = PIN.search(text)
-        if m:
-            pins.append((m.group(2), path, PIN))
-        elif os.path.dirname(path) != proj and ANDROID.search(text) and "buildToolsVersion" not in text:
+        with open(path, encoding="utf-8") as stream:
+            text = stream.read()
+        matches = list(PIN.finditer(text))
+        if matches:
+            pins.extend((m.group(2), path, PIN) for m in matches)
+        elif os.path.dirname(path) != proj and ANDROID.search(text):
             unpinned_module = True
         elif os.path.dirname(path) == proj and re.search(r"^\s*android\s*\{", text, re.M):
             unpinned_module = True
-    if not agp and not pins:
+    if not agp and not pins and not unpinned_module:
         return None
-    return {"pins": pins, "agp": agp, "default": bool(agp) and (unpinned_module or not pins)}
+    return {"pins": pins, "agp": agp, "default": unpinned_module or not pins}
 
 
 def in_use():
     """({версия: [кто]}, [проекты, где версию по умолчанию узнать не удалось])."""
     used, unknown = {}, []
-    for proj in projects():
-        u = usage(proj)
+    for proj in projects(include_worktrees=True):
+        try:
+            u = usage(proj)
+        except (OSError, UnicodeError):
+            unknown.append(os.path.basename(proj))
+            continue
         if not u:
             continue
         name = os.path.basename(proj)
         for v in sorted({p[0] for p in u["pins"]}):
             used.setdefault(v, []).append(name)
         if u["default"]:
-            d = agp_default(u["agp"])
+            d = agp_default(u["agp"]) if u["agp"] else None
             if d:
                 used.setdefault(d, []).append(f"{name} (AGP {u['agp']} по умолчанию)")
             else:
-                unknown.append(f"{name} (AGP {u['agp']})")
+                unknown.append(f"{name} (AGP {u['agp']})" if u["agp"] else f"{name} (версия AGP не найдена)")
     return used, unknown
 
 
@@ -136,11 +146,11 @@ def status():
     inst = installed()
     newest = latest() if has_flag(args, "--check") else None
     print(paint(f"Build-tools в {tilde(os.path.join(SDK, 'build-tools'))}:", "1;34"))
-    if not used and not inst:
+    if not used and not inst and not unknown:
         print("  не установлены, и проекты их не просят")
     for v in sorted(set(used) | set(inst), key=version_key, reverse=True):
         who = ", ".join(used.get(v, []))
-        line = f"  {v:<10} " + (f"проекты: {who}" if who else paint("не используется", "33"))
+        line = f"  {v:<10} " + (f"проекты: {who}" if who else paint("нужно проверить" if unknown else "не используется", "33"))
         if v in inst:
             hint = paint("   -> mnrh build-tools clean", "2") if not who and not unknown else ""
             line += paint(f"   {human(sizes([inst[v]]))}", "2") + hint
@@ -148,7 +158,7 @@ def status():
             line += paint("   не установлена, AGP скачает при сборке", "2")
         print(line)
     if unknown:
-        print(paint(f"\nНе узнал версию по умолчанию: {', '.join(unknown)}. AGP этой версии нет в кеше Gradle, "
+        print(paint(f"\nНе узнал версию по умолчанию: {', '.join(unknown)}. Проверь каталог версий и кеш AGP, "
                     f"собери проект один раз. Пока так, clean ничего не удаляет.", "33"))
     if newest:
         pinned = [v for v in used if any("по умолчанию" not in w for w in used[v])]
@@ -161,6 +171,7 @@ def status():
 
 
 def clean():
+    dry = clean_options(args[1:])
     if not SDK:
         print("Android SDK не найден.")
         return
@@ -180,24 +191,27 @@ def clean():
     print(f"Будет удалено {human(total)}: build-tools {', '.join(sorted(targets, key=version_key))}")
     print(paint(f"Остаются: {', '.join(sorted(used, key=version_key))}. Удаленная версия скачается снова, "
                 f"если какой-то проект ее попросит.", "2"))
+    if dry:
+        return
     if not confirm("Удалить?", assume_yes):
         print("Отменено.")
         return
-    for p in targets.values():
-        remove_under_home(p)
-    left = [v for v in targets if os.path.exists(targets[v])]
-    if left:
-        print(f"{BAD} Не удалил {', '.join(left)}: SDK не в домашней папке, удали сам.")
-    print(f"Готово, освобождено около {human(total - sizes([targets[v] for v in left]))}.")
+    import disk
+    import disktools
+    used_now, unknown_now = in_use()
+    if unknown_now or targets.keys() & used_now.keys() or disk.app_running("gradle"):
+        sys.exit("Список нужных версий изменился или идёт сборка. Очистка пропущена.")
+    disk.busy = {}
+    entries = [disk.Item(disk.SAFE, f"build-tools {v}", [p], size=du_bytes(p), app="gradle",
+                         guard=("sdk", HOME)) for v, p in targets.items()]
+    if any(not entry.paths or not disktools.direct_path(entry.paths[0], HOME) for entry in entries):
+        sys.exit("Путь к SDK изменился или находится вне домашней папки.")
+    sys.exit(disk.run_cleanup(entries))
 
 
 def update_one(proj, pins, target):
     files = sorted({path for _, path, _ in pins})
     rels = [os.path.relpath(f, proj) for f in files]
-    dirty = subprocess.run(["git", "-C", proj, "status", "--porcelain", "--"] + rels,
-                           capture_output=True, text=True).stdout.strip()
-    if dirty:
-        return False, f"есть незакоммиченные правки в {', '.join(rels)}, пропускаю"
     for path, rel in zip(files, rels):
         text = open(path, encoding="utf-8").read()
         for _, p, rx in pins:
@@ -210,22 +224,19 @@ def update_one(proj, pins, target):
 
 
 def update():
-    target = None
-    if "--version" in args:
-        i = args.index("--version")
-        target = args[i + 1] if i + 1 < len(args) else None
+    target, selected, names = scope("build-tools", args[1:])
     target = target or latest()
     if not target:
         sys.exit("Не узнал последнюю версию build-tools: нет сети? Укажи сам: mnrh build-tools update --version 37.0.0")
-    names = [a for a in args[1:] if not a.startswith("-") and a != target]
     behind = []
-    for proj in projects():
-        u = usage(proj)
+    for proj in selected:
+        try:
+            u = usage(proj)
+        except (OSError, UnicodeError) as err:
+            sys.exit(f"Проверка проекта не удалась · {err}")
         old = [p for p in (u or {}).get("pins", []) if version_key(p[0]) < version_key(target)]
         if old:
             behind.append((proj, old))
-    if names:
-        behind = [b for b in behind if any(os.path.basename(b[0]).startswith(n) for n in names)]
     if not behind:
         print(f"Нигде не прописана версия build-tools старее {target}." if not names else "Среди названных отстающих нет.")
         print(paint("Где версия не прописана, ее выбирает AGP: обнови AGP.", "2"))
@@ -255,14 +266,10 @@ def update():
                 print("Ничего не менял.")
                 return
         behind = [behind[i] for i in sorted(picked)]
-    elif not assume_yes and not has_flag(args, "--all") and not names:
-        print("Не терминал, выбрать нельзя. Без вопросов: mnrh build-tools update --all -y "
-              "или mnrh build-tools update <проект> -y")
-        sys.exit(2)
     print(paint(f"Поднимаю build-tools до {target}: {', '.join(os.path.basename(p) for p, _ in behind)}", "1;34"))
     done = []
     for proj, pins in behind:
-        ok, msg = update_one(proj, pins, target)
+        ok, msg = guarded(proj, {p for _, p, _ in pins}, update_one, pins, target)
         print(f"  {OK if ok else BAD} {os.path.basename(proj)}: {msg}")
         if ok:
             done.append(os.path.basename(proj))
@@ -270,6 +277,8 @@ def update():
         missing = "" if target in installed() else f" Build-tools {target} еще не стоят, AGP скачает их при первой сборке."
         print(paint(f"\nГотово: {', '.join(done)}. Изменения не закоммичены — собери проект и закоммить.{missing} "
                     f"Старые версии убрать потом: mnrh build-tools clean", "2"))
+    if len(done) != len(behind):
+        sys.exit(1)
 
 
 if args and args[0] == "clean":

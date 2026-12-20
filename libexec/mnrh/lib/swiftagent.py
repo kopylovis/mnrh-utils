@@ -283,9 +283,18 @@ class SwiftAgent:
         return False
 
     def restart(self):
-        self.launchctl("kickstart", "-k", f"{self.domain}/{self.label}")
-        time.sleep(1)
-        return self.state()
+        previous = (self.state() or {}).get("pid")
+        result = self.launchctl("kickstart", "-k", f"{self.domain}/{self.label}")
+        if result.returncode:
+            return None
+        for _ in range(20):
+            time.sleep(0.25)
+            state = self.state()
+            if state and state.get("pid") != previous:
+                proc = subprocess.run(["ps", "-p", str(state["pid"]), "-o", "comm="], capture_output=True, text=True)
+                if proc.returncode == 0 and os.path.basename(proc.stdout.strip()) == os.path.basename(self.bin):
+                    return state
+        return None
 
     def uninstall(self):
         self.stop()

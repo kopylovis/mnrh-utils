@@ -11,29 +11,42 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (DEV, HOME, RECENT_DAYS, android_sdk, du_bytes, gradle_build_dirs, gradle_versions_in_use, has_flag, human,
+import disktools as dt
+from mnrhlib import (checked, clean_options, confirm, DEV, HOME, RECENT_DAYS, android_sdk, du_bytes, gradle_versions_in_use, has_flag,
                      konan_prebuilts, konan_unused, kotlin_versions_in_use, last_change, orphan_paths, paint, projects,
-                     remove_under_home, run, tilde, version_key)
+                     run, tilde, version_key)
 
 args = sys.argv[1:]
-if has_flag(args, "-h", "--help"):
+if __name__ == "__main__" and has_flag(args, "-h", "--help"):
     print("mnrh disk              меню с действиями (без терминала — то же, что status)")
     print("mnrh disk status       что можно почистить: безопасное и то, что удалять осознанно")
+    print("mnrh disk audit        кандидаты на очистку и крупные папки для ручной проверки, без удаления")
     print("mnrh disk clean        отметить в списке, что удалить (безопасное уже отмечено), и удалить")
+    print("mnrh disk clean -n     показать план автоматической очистки без удаления")
     print("mnrh disk clean -y     без вопросов удалить безопасное, что в меню отмечено заранее, для скриптов")
     print("mnrh disk top          куда ушло место на всем диске, по папкам")
     print("mnrh disk top <папка>  что внутри папки, по убыванию; -n 30 показать больше строк (по умолчанию 15)")
     print()
+    print("Перед очисткой виден общий объём, после — сколько места было и стало свободно из полной ёмкости.")
+    print("Кеши Unity, сборки SwiftPM и Xcode в проектах, CoreDevice и папки Claude выбираются вручную.")
     print("Крупные пункты разбиты на части: build/ по проектам, DerivedData, версии Gradle и Kotlin/Native.")
     print("build/ и DerivedData заранее отмечены только у проектов, где давно ничего не менялось.")
     print()
     print("Кеши приложений, которые сейчас открыты (Chrome, Android Studio…), пропускаются: закрой и повтори.")
     sys.exit(0)
-apply = has_flag(args, "--apply") or (args[:1] == ["clean"])
+audit = args[:1] == ["audit"]
+apply = args[:1] == ["clean"]
 assume_yes = has_flag(args, "-y", "--yes")
 
 L = os.path.join(HOME, "Library")
 SAFE, REVIEW = "safe", "review"
+VOLUME = "/System/Volumes/Data"
+
+
+def human(size):
+    return dt.gb(size) if size >= 1e9 else f"{size / 1e6:.0f} МБ"
+
+
 MIN_SHOW = 1048576
 BIG = 300 * 1048576
 
@@ -43,7 +56,7 @@ SHOW_PARTS = 5
 
 
 class Item:
-    def __init__(self, level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None):
+    def __init__(self, level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None, guard=None):
         self.level = level
         self.label = label
         self.paths = [p for p in paths if os.path.lexists(p)]
@@ -52,6 +65,7 @@ class Item:
         self.size = size
         self.app = app
         self.group = group
+        self.guard = guard
         self.marked = level == SAFE if marked is None else marked
 
 
@@ -60,10 +74,10 @@ covered = set()
 group_hints = {}
 
 
-def add(level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None):
-    it = Item(level, label, paths, hint, action, size, app, group, marked)
+def add(level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None, guard=None):
+    it = Item(level, label, paths, hint, action, size, app, group, marked, guard)
     covered.update(os.path.realpath(p) for p in it.paths)
-    if it.paths or it.size:
+    if it.paths or it.size or (it.action and it.size == 0):
         items.append(it)
 
 
@@ -99,13 +113,28 @@ def project_idle_days(proj):
 def app_running(app):
     if not app:
         return False
-    if app == "gradle":
-        return bool(run(["pgrep", "-f", "GradleDaemon"]).strip())
-    if app.startswith("avd:"):
-        return bool(run(["pgrep", "-f", f"-avd {app[4:]}( |$)"]).strip())
+    if app == "Unity":
+        return bool(run(["pgrep", "-x", "Unity"]).strip())
+    if app == "Xcode":
+        return bool(run(["pgrep", "-x", r"Xcode|swift-frontend|swift-build|xcodebuild|clang|clang\+\+"]).strip())
+    if app == "gradle" or app.startswith("avd:") or app == "android-images":
+        try:
+            procs = checked(["ps", "-axww", "-o", "comm=,args="]).strip()
+        except OSError:
+            return True
+        if not procs:
+            return True
+        if app == "gradle":
+            return any(re.search(r"(?:^|/)java\s", line) and
+                       re.search(r"GradleDaemon|GradleWrapperMain|GradleWorkerMain|KotlinCompileDaemon|GradleMain", line)
+                       for line in procs.splitlines())
+        if app == "android-images":
+            return bool(re.search(r"(?:^|/)(?:emulator|qemu-system-\S+)\s", procs, re.M))
+        name = re.escape(app[4:])
+        return bool(re.search(rf"(?:^|\s)(?:-avd\s+|@){name}(?:\s|$)", procs))
     if app == "instruments":
         return bool(run(["pgrep", "-f", "/Instruments.app/Contents/MacOS/|/usr/bin/xctrace "]).strip())
-    return bool(run(["pgrep", "-f", f"/{app}.app/Contents/MacOS/"]).strip())
+    return bool(run(["pgrep", "-f", rf"/{re.escape(app)}\.app/Contents/MacOS/"]).strip())
 
 
 def newest_keep(paths, recent_days=7):
@@ -148,29 +177,55 @@ def scan_ides():
               hint="плагины и настройки прошлых версий, текущая их уже перенесла")
 
 
-def scan_build_outputs():
-    builds, modules = [], []
-    for proj in projects():
+def scan_build_outputs(gradle_only=False):
+    build_title = f"build/ и .gradle/ в проектах {tilde(DEV)}"
+    group_hints[build_title] = f"отмечены игнорируемые сборки основных копий без коммитов {IDLE_DAYS}+ дн."
+    group_hints["node_modules в проектах"] = "вернутся через npm install"
+    hints = {"Unity": "кеши Bee, PlayerDataCache и BurstCache, первая сборка будет дольше",
+             "SwiftPM": ".build с зависимостями, потребуется повторная сборка",
+             "Xcode": "локальная DerivedData, сборка и индексы пересоздадутся"}
+    for proj in projects(include_worktrees=True):
+        if not dt.direct_path(proj, HOME) or not dt.direct_path(proj, DEV):
+            continue
         name = os.path.basename(proj)
+        worktree = os.path.isfile(os.path.join(proj, ".git"))
         idle = project_idle_days(proj)
         when = f", последний коммит {ago(idle)}" if idle is not None else ""
-        stale = idle is None or idle >= IDLE_DAYS
-        dirs = gradle_build_dirs(proj)
-        if dirs:
-            builds.append((name + when, dirs, stale))
-        found = []
-        for root, subdirs, files in os.walk(proj):
-            if "node_modules" in subdirs:
+        gradle, found = [], []
+        outputs = {key: [] for key in hints}
+        for root, dirs, files in os.walk(proj):
+            if root != proj and (".git" in dirs or ".git" in files):
+                dirs.clear()
+                continue
+            if "node_modules" in dirs:
                 found.append(os.path.join(root, "node_modules"))
-            subdirs[:] = [d for d in subdirs if d not in ("node_modules", ".git", "build")]
+            if "build" in dirs and {"build.gradle", "build.gradle.kts"}.intersection(files):
+                gradle.append(os.path.join(root, "build"))
+            if root == proj and ".gradle" in dirs:
+                gradle.append(os.path.join(root, ".gradle"))
+            for kind, path in dt.project_outputs(root, dirs, files):
+                if dt.ignored_output(proj, path):
+                    outputs[kind].append(path)
+            dirs[:] = [d for d in dirs if d not in (".git", "build", ".gradle", ".build", ".idea",
+                                                    "Library", "Pods", "node_modules", "DerivedData")]
+        gradle = [path for path in gradle if dt.ignored_output(proj, path)]
+        found = [path for path in found if dt.ignored_output(proj, path)]
+        if gradle:
+            add(SAFE, name + when, gradle, group=build_title, app="gradle", guard=("project", proj),
+                marked=not worktree and idle is not None and idle >= IDLE_DAYS)
+        if gradle_only:
+            continue
         if found:
-            modules.append((name + when, found, False))
-    add_group(SAFE, f"build/ и .gradle/ в проектах {tilde(DEV)}", builds,
-              hint=f"пересоберутся при следующей сборке, заранее отмечены проекты без коммитов {IDLE_DAYS}+ дн.")
-    add_group(REVIEW, "node_modules в проектах", modules, hint="вернутся через npm install")
+            add(REVIEW, name + when, found, group="node_modules в проектах", guard=("project", proj))
+        for kind, paths in outputs.items():
+            if paths:
+                title = f"{kind} · сборки проектов"
+                group_hints[title] = hints[kind]
+                add(REVIEW, name, paths, app="Unity" if kind == "Unity" else "Xcode",
+                    group=title, guard=("project", proj))
 
 
-def scan_gradle():
+def scan_gradle(versions_only=False):
     used = gradle_versions_in_use()
     g = os.path.join(HOME, ".gradle")
     if not used or not os.path.isdir(g):
@@ -182,10 +237,12 @@ def scan_gradle():
             stale.setdefault(v, []).append(p)
     for p in glob.glob(os.path.join(g, "wrapper", "dists", "gradle-*")):
         v = re.sub(r"gradle-([\d.]+)-(bin|all)", r"\1", os.path.basename(p))
-        if v not in used:
+        if re.fullmatch(r"[\d.]+", v) and v not in used:
             stale.setdefault(v, []).append(p)
     add_group(SAFE, f"Gradle: версии, которые не использует ни один проект (в работе: {', '.join(sorted(used))})",
-              [(f"Gradle {v}", paths, True) for v, paths in sorted(stale.items(), key=lambda kv: version_key(kv[0]))])
+              [(f"Gradle {v}", paths, True) for v, paths in sorted(stale.items(), key=lambda kv: version_key(kv[0]))], app="gradle")
+    if versions_only:
+        return
     day_ago = time.time() - 86400
     tmp = [p for p in glob.glob(os.path.join(g, ".tmp", "*")) + glob.glob(os.path.join(g, ".tmp", ".*"))
            if os.path.basename(p) != ".DS_Store" and os.path.lexists(p) and os.lstat(p).st_mtime < day_ago]
@@ -208,18 +265,26 @@ def scan_konan():
     add_group(SAFE, f"Kotlin/Native старых версий (в проектах: {', '.join(sorted(used))})",
               [(os.path.basename(p).replace("kotlin-native-prebuilt-", "Kotlin/Native "), [p], True)
                for p in sorted(old, key=lambda p: version_key(os.path.basename(p)))],
-              hint="скачается снова, если какой-то проект вернется на эту версию")
-    add(SAFE, "Kotlin/Native: LLVM и инструменты от старых версий", deps,
+              app="gradle", hint="скачается снова, если какой-то проект вернется на эту версию")
+    add(SAFE, "Kotlin/Native: LLVM и инструменты от старых версий", deps, app="gradle",
         hint="текущим версиям Kotlin не нужны")
 
 
-def scan_devices():
-    devs = json.loads(run(["xcrun", "simctl", "list", "devices", "-j"]) or "{}").get("devices", {})
+def erase_device(udid):
+    devices, _ = sim_inventory()
+    if not any(d["udid"] == udid and d.get("state") == "Shutdown" and d.get("isAvailable") is True
+               for group in devices.values() for d in group):
+        return False
+    checked(["xcrun", "simctl", "erase", udid], timeout=120)
+    return True
+
+
+def scan_devices(devs):
     for rt, lst in devs.items():
         runtime = rt.split(".")[-1].replace("-", " ", 1).replace("-", ".")
         for d in lst:
             size = d.get("dataPathSize", 0)
-            if size < BIG or not d.get("isAvailable", True) or d.get("state") == "Booted":
+            if size < BIG or not d.get("isAvailable") or d.get("state") != "Shutdown":
                 continue
             data = d.get("dataPath", "")
             try:
@@ -230,7 +295,7 @@ def scan_devices():
             udid = d["udid"]
             add(REVIEW, f"симулятор {d['name']} ({runtime}): приложения и данные, {when}".rstrip(", "), size=size,
                 hint="сбросится до чистого, само устройство останется",
-                action=lambda u=udid: subprocess.run(["xcrun", "simctl", "erase", u], capture_output=True).returncode == 0)
+                action=lambda u=udid: erase_device(u))
 
 
 AVD_IDLE_DAYS = 60
@@ -250,13 +315,27 @@ def avd_last_run(avd):
 def scan_avds():
     avd_dir = os.path.join(HOME, ".android", "avd")
     images, idle = set(), []
+    complete = not any(os.environ.get(k) for k in ("ANDROID_AVD_HOME", "ANDROID_USER_HOME", "ANDROID_EMULATOR_HOME"))
+    for ini in glob.glob(os.path.join(avd_dir, "*.ini")):
+        try:
+            with open(ini, encoding="utf-8", errors="replace") as stream:
+                config = stream.read()
+            actual = re.search(r"^path=(.+)$", config, re.M)
+            expected = os.path.splitext(ini)[0] + ".avd"
+            if not actual or not os.path.isdir(expected) or os.path.realpath(actual[1]) != os.path.realpath(expected):
+                complete = False
+        except OSError:
+            complete = False
     for avd in sorted(glob.glob(os.path.join(avd_dir, "*.avd"))):
         name = os.path.basename(avd)[:-4]
         try:
             config = open(os.path.join(avd, "config.ini"), encoding="utf-8", errors="replace").read()
         except OSError:
             config = ""
-        images |= {m.strip().rstrip("/") for m in re.findall(r"^image\.sysdir\.\d+\s*=\s*(.+)$", config, re.M)}
+        refs = re.findall(r"^image\.sysdir\.\d+\s*=\s*(.+)$", config, re.M)
+        if not refs or any(not ref.strip().startswith("system-images/") for ref in refs):
+            complete = False
+        images.update(os.path.normpath(ref.strip()) for ref in refs)
         days = days_since(avd_last_run(avd))
         if days >= AVD_IDLE_DAYS:
             idle.append((f"{name}, не запускался {days} дн.", [avd, os.path.join(avd_dir, name + ".ini")], name))
@@ -274,7 +353,7 @@ def scan_avds():
         add(REVIEW, label, paths, group=title, marked=False, app=f"avd:{name}")
 
     sdk = android_sdk()
-    if not sdk or not os.path.isdir(os.path.join(avd_dir)):
+    if not complete or not sdk or not os.path.isdir(avd_dir):
         return
     unused = []
     for p in sorted(glob.glob(os.path.join(sdk, "system-images", "*", "*", "*"))):
@@ -282,7 +361,7 @@ def scan_avds():
         if os.path.isdir(p) and rel not in images:
             unused.append((rel.replace("system-images/", "", 1), [p], False))
     add_group(REVIEW, "образы Android, которые не нужны ни одному эмулятору", unused,
-              hint="скачаются снова, если создать эмулятор на этом образе")
+              hint="скачаются снова, если создать эмулятор на этом образе", app="android-images")
 
 
 def scan_archives():
@@ -309,7 +388,8 @@ def scan_archives():
               hint="у каждой версии остается последняя сборка с dSYM для расшифровки падений")
 
 
-FRIENDLY = {"com.openai.codex": ("Codex", "Codex"), "codex-runtimes": ("Codex: среды выполнения", "Codex"),
+FRIENDLY = {"com.unity3d.UnityEditor": ("Unity Editor", "Unity"),
+            "com.openai.codex": ("Codex", "Codex"), "codex-runtimes": ("Codex: среды выполнения", "Codex"),
             "termius-updater": ("Termius: загруженные обновления", None), "com.spotify.client": ("Spotify", "Spotify"),
             "puppeteer": ("Puppeteer: браузеры для тестов", None), "mcp-devices": ("MCP mobile", None),
             "Yarn": ("Yarn", None), "ms-playwright": ("Playwright: браузеры для тестов", None),
@@ -326,7 +406,7 @@ def scan_app_caches():
                     or os.path.realpath(p) in covered:
                 continue
             size = du_bytes(p)
-            if size < BIG:
+            if size < 100 * 1048576:
                 continue
             label, app = FRIENDLY.get(name, (name, None))
             add(REVIEW, f"кеш {label}", [p], size=size, app=app, hint="приложение пересоздаст")
@@ -341,10 +421,37 @@ def scan_app_caches():
             add(REVIEW, f"кеш JetBrains {os.path.basename(p)}" + (": индексы" if ide else ""), [p],
                 hint="переиндексирует при запуске" if ide else "приложение пересоздаст")
     mnrh = os.path.join(HOME, ".cache", "mnrh")
-    add(SAFE, "снимки окон mnrh shot", [os.path.join(mnrh, "shots")])
+    add(SAFE, "снимки старых версий mnrh shot", [os.path.join(mnrh, "shots")])
     add(REVIEW, "резервные копии agentmeister sessions slim", glob.glob(os.path.join(mnrh, "slim-backup", "*")),
         hint="после удаления сжатие уже не вернуть через --undo")
 
+
+
+def scan_extra_caches():
+    updates = f"{L}/Application Support/UnityHub/hub-gpui/updates"
+    if dt.direct_path(updates, HOME):
+        duplicates = list(dt.unity_duplicates(updates))
+        archives = sum(p.endswith(".zip") for p in duplicates)
+        add(REVIEW, f"Unity Hub · повторы обновлений ({archives} архивов)",
+            duplicates, app="Unity Hub", guard=("updates", updates),
+            hint="одинаковые ZIP и их распаковки, последняя копия останется")
+    deltas = f"{L}/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/AppInstallationBinaryDeltas"
+    if dt.direct_path(deltas, HOME):
+        add(REVIEW, "CoreDevice · кеш установки приложений на устройства", [deltas], app="Xcode",
+            guard=("cache", HOME), hint="следующая установка может занять больше времени")
+    for title, base, paths in temp_candidates():
+        group_hints[title] = "не менялись больше суток, проверь содержимое перед удалением"
+        for path in paths:
+            if dt.direct_path(path, base) and dt.stale_temp(path):
+                name = path if base == "/private/tmp" else os.path.basename(path)
+                add(REVIEW, name, [path], group=title, guard=("temp", base))
+
+
+def temp_candidates():
+    base = f"/private/tmp/claude-{os.getuid()}/s"
+    pads = [p for p in glob.glob(f"{base}/*/scratchpad") if os.path.basename(os.path.dirname(p)).isdigit()]
+    yield "Claude · временные рабочие папки", "/private/tmp", pads
+    yield "Robolectric · распакованные ресурсы", USER_TEMP, [f"{USER_TEMP}/robolectric-nativeruntime-assets"]
 
 
 def scan_simple_caches():
@@ -382,11 +489,11 @@ def scan_brew():
         size, whole = brew_frees(old.result()), brew_frees(every.result())
     if size:
         add(SAFE, "Homebrew: старые версии и кеш загрузок", size=size,
-            action=lambda: subprocess.run(["brew", "cleanup"], capture_output=True, env=env))
+            action=lambda: subprocess.run(["brew", "cleanup"], capture_output=True, env=env).returncode == 0)
     if whole - size >= MIN_SHOW:
         add(REVIEW, "Homebrew: загрузки текущих версий", size=whole - size,
             hint="нужны, только чтобы переустановить без интернета",
-            action=lambda: subprocess.run(["brew", "cleanup", "--prune=all"], capture_output=True, env=env))
+            action=lambda: subprocess.run(["brew", "cleanup", "--prune=all"], capture_output=True, env=env).returncode == 0)
 
 
 USER_CACHE = os.path.realpath(run(["getconf", "DARWIN_USER_CACHE_DIR"], timeout=5).strip() or "/nonexistent")
@@ -404,7 +511,7 @@ def find_traces():
             found += [os.path.join(root, d) for d in dirs if d.endswith(".trace")]
             found += [os.path.join(root, f) for f in files if f.endswith(".ktrace")]
             dirs[:] = [d for d in dirs if not d.endswith(".trace") and not d.startswith(".")
-                       and d not in ("node_modules", "build", "Pods", "DerivedData")
+                       and d not in ("node_modules", "build", "Pods", "DerivedData", "Library")
                        and root.count("/") - base_depth < depth]
     return found
 
@@ -456,7 +563,7 @@ def scan_downloads():
                 if days < FILE_DAYS:
                     continue
                 (installers if f.lower().endswith(INSTALLERS) else other).append((p, days))
-    for title, found, marked in (("установщики в Загрузках и на Рабочем столе", installers, True),
+    for title, found, marked in (("установщики в Загрузках и на Рабочем столе", installers, False),
                                  ("крупные файлы в Загрузках и на Рабочем столе", other, False)):
         group_hints[title] = f"не открывались {FILE_DAYS}+ дн., уйдут в Корзину"
         TO_TRASH.add(title)
@@ -473,11 +580,11 @@ def scan_orphans():
     group_hints[title] = "приложений с такими bundle id нет, уйдут в Корзину"
     TO_TRASH.add(title)
     for p in found:
-        add(REVIEW, tilde(p), [p], group=title, marked=False, action=lambda path=p: to_trash(path))
+        add(REVIEW, tilde(p), [p], group=title, marked=False, guard=("orphan", HOME), action=lambda path=p: to_trash(path))
 
 
 def scan_dev_caches():
-    add(SAFE, "кеш модулей clang", [os.path.join(USER_CACHE, "clang", "ModuleCache")],
+    add(SAFE, "кеш модулей clang", [os.path.join(USER_CACHE, "clang", "ModuleCache")], app="Xcode",
         hint="Xcode и clang соберут модули заново при следующей сборке")
     add(SAFE, "временные файлы Instruments", glob.glob(os.path.join(USER_TEMP, "instruments*.ktrace")),
         app="instruments", hint="остаются после профилирования, одна запись бывает на 5-20 ГБ")
@@ -501,14 +608,21 @@ def scan_dev_caches():
 PLATFORMS = {"iphonesimulator": "iOS", "watchsimulator": "watchOS", "appletvsimulator": "tvOS", "xrsimulator": "visionOS"}
 
 
-def scan_simulators():
-    devs = json.loads(run(["xcrun", "simctl", "list", "devices", "-j"]) or "{}").get("devices", {})
-    unavailable = [d for lst in devs.values() for d in lst if not d.get("isAvailable", True)]
-    paths = [d["dataPath"].rsplit("/data", 1)[0] for d in unavailable if d.get("dataPath")]
-    add(SAFE, f"iOS-симуляторы без runtime ({len(unavailable)})", paths,
-        action=lambda: subprocess.run(["xcrun", "simctl", "delete", "unavailable"], capture_output=True))
+def sim_inventory():
+    try:
+        devices = json.loads(checked(["xcrun", "simctl", "list", "devices", "-j"]))["devices"]
+        runtimes = json.loads(checked(["xcrun", "simctl", "runtime", "list", "-j"]))
+        if (not isinstance(devices, dict) or not isinstance(runtimes, dict)
+                or any(not isinstance(group, list) or any(not isinstance(d, dict) or not d.get("udid")
+                                                          for d in group) for group in devices.values())
+                or any(not isinstance(r, dict) for r in runtimes.values())):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError) as err:
+        raise OSError("неполный ответ simctl") from err
+    return devices, runtimes
 
-    runtimes = json.loads(run(["xcrun", "simctl", "runtime", "list", "-j"]) or "{}")
+
+def old_runtimes(devs, runtimes):
     count = {rt: len(lst) for rt, lst in devs.items() if lst}
     by_platform = {}
     for rid, r in runtimes.items():
@@ -525,17 +639,58 @@ def scan_simulators():
             if rid == newest or r.get("deletable") is False:
                 continue
             last = r.get("lastUsedAt")
-            days = (now - datetime.fromisoformat(last.replace("Z", "+00:00"))).days if last else None
+            try:
+                days = (now - datetime.fromisoformat(last.replace("Z", "+00:00"))).days if last else None
+            except (TypeError, ValueError, AttributeError):
+                continue
             if days is None or days > 60:
-                when = f"не запускался {days} дн." if days is not None else "ни разу не запускался"
-                n = count.get(r.get("runtimeIdentifier"), 0)
-                when += f", симуляторов на нем {n}" if n else ", симуляторов на нем нет"
-                add(REVIEW, f"runtime {name} {r.get('version')} ({r.get('build')}), {when}".replace("  ", " "),
-                    size=r.get("sizeBytes", 0),
-                    hint="симуляторы этой версии перестанут запускаться, скачать заново можно в Xcode",
-                    action=lambda r_id=rid: subprocess.run(["xcrun", "simctl", "runtime", "delete", r_id],
-                                                           capture_output=True, timeout=600).returncode == 0)
+                yield rid, r, name, days, count.get(r.get("runtimeIdentifier"), 0)
 
+
+def unavailable_ids(devs):
+    return {d["udid"] for group in devs.values() for d in group if d.get("isAvailable") is False
+            and d.get("state") in (None, "Shutdown")}
+
+
+def delete_sim(identifier, runtime=False):
+    devices, runtimes = sim_inventory()
+    if runtime:
+        if identifier not in {row[0] for row in old_runtimes(devices, runtimes)}:
+            return False
+        checked(["xcrun", "simctl", "runtime", "delete", identifier], timeout=600)
+    else:
+        if identifier not in unavailable_ids(devices):
+            return False
+        checked(["xcrun", "simctl", "delete", identifier], timeout=120)
+    devices, runtimes = sim_inventory()
+    if runtime:
+        return identifier not in runtimes
+    return all(d["udid"] != identifier for group in devices.values() for d in group)
+
+
+def scan_sim_data(include_runtime=True):
+    devs, runtimes = sim_inventory()
+    unavailable = unavailable_ids(devs)
+    for group in devs.values():
+        for d in group:
+            uid = d["udid"]
+            if uid in unavailable:
+                add(REVIEW, f"симулятор без runtime · {d.get('name', '?')} · {uid}", size=d.get("dataPathSize") or 0,
+                    hint="данные устройства будут удалены", action=lambda u=uid: delete_sim(u))
+    if include_runtime:
+        for rid, r, name, days, count in old_runtimes(devs, runtimes):
+            when = f"не запускался {days} дн." if days is not None else "ни разу не запускался"
+            add(REVIEW, f"runtime {name} {r.get('version')} ({r.get('build')}) · {when} · устройств {count}",
+                size=r.get("sizeBytes") or 0, hint="симуляторы этой версии перестанут запускаться",
+                action=lambda key=rid: delete_sim(key, runtime=True))
+    return devs
+
+
+def scan_simulators():
+    try:
+        scan_devices(scan_sim_data())
+    except OSError as err:
+        print(f"Не удалось проверить симуляторы · {err}")
     ds = glob.glob(f"{L}/Developer/Xcode/iOS DeviceSupport/*")
     if len(ds) > 1:
         keep = newest_keep(ds)
@@ -578,6 +733,47 @@ def top_limit():
     return 15
 
 
+def disk_audit():
+    print(paint("Дополнительная проверка · только просмотр", "1;34"))
+    system = {f"{VOLUME}/macOS Install Data": "остатки установщика macOS",
+              "/Library/Developer/CoreSimulator/Caches": "системный кеш симуляторов",
+              "/Library/Updates": "обновления macOS",
+              f"{L}/Developer/Xcode/iOS DeviceSupport": "символы отладки iOS",
+              f"{L}/Android/sdk/system-images": "образы Android"}
+    for path in glob.glob(f"{VOLUME}/System/Library/AssetsV2/*SimulatorRuntime"):
+        system[path] = "образы симуляторов Apple"
+    for path, label in system.items():
+        size = du_bytes(path)
+        if size >= MIN_SHOW:
+            print(f"  {size_col(size)}  {label} · {tilde(path)}")
+
+    clones = os.path.join(os.path.dirname(USER_TEMP), "X", "com.google.Chrome.code_sign_clone")
+    chrome = "/Applications/Google Chrome.app"
+    if os.path.isdir(clones) and os.path.isdir(chrome):
+        try:
+            extra = dt.estimate([clones], exclude=[chrome])
+            print(f"  {size_col(extra)}  копии Chrome сверх установленной версии · оценка APFS")
+        except OSError:
+            print("  Не удалось оценить копии Chrome.")
+    paths = []
+    for pattern in ("Containers/*/Data/Library/Caches", "Group Containers/*/Library/Caches",
+                    "Application Support/*/Cache", "Application Support/*/Code Cache",
+                    "Application Support/*/updates", "Caches/*"):
+        paths.extend(glob.glob(os.path.join(glob.escape(L), pattern)))
+    paths.extend(children(os.path.join(HOME, ".cache")))
+    paths.extend(p for _, _, group in temp_candidates() for p in group)
+    for project in projects(include_worktrees=True):
+        for name in ("build", "Builds", "Library", ".build", "out", "dist", "target"):
+            paths.append(os.path.join(project, name))
+    extra = {p for p in paths if os.path.isdir(p) and not os.path.islink(p)
+             and not any(p == c or dt.under(p, c) for c in covered)}
+    print(paint("Крупные папки для проверки · могут включать уже показанные файлы", "1;34"))
+    for path, size in sorted(sizes_of(extra).items(), key=lambda pair: -pair[1]):
+        if size >= BIG:
+            print(f"  {size_col(size)}  {tilde(path)}")
+    print("Эти размеры не суммируются. Здесь могут быть нужные данные и активные сборки.\n")
+
+
 def disk_top():
     rest = [a for a in args[1:] if not a.startswith("-") and not a.isdigit()]
     limit = top_limit()
@@ -591,14 +787,15 @@ def disk_top():
         print(paint(f"  {human(sum(found.values())):>9}  всего", "1"))
         print(paint("Глубже: mnrh disk top <папка>. Что из этого можно почистить: mnrh disk", "2"))
         return
-    total, used, free = shutil.disk_usage("/System/Volumes/Data")
+    total, used, free = shutil.disk_usage(VOLUME)
     print(f"Занято {human(used)} из {human(total)}, свободно {human(free)}")
     print(paint("Считаю размеры, это займет около минуты…", "2") + "\n")
     lib = os.path.join(HOME, "Library")
     # Папки с разбивкой считаем по детям за один проход: итог папки = сумма детей.
     split = {HOME: [c for c in children(HOME) if c != lib], lib: children(lib),
              "/Applications": children("/Applications"), "/Library": children("/Library")}
-    whole = [("/opt/homebrew", "Homebrew /opt/homebrew"), ("/usr/local", "/usr/local"),
+    whole = [(f"{VOLUME}/macOS Install Data", "установщик macOS"), ("/private/tmp", "временные файлы /private/tmp"),
+             ("/opt/homebrew", "Homebrew /opt/homebrew"), ("/usr/local", "/usr/local"),
              ("/private/var/folders", "временные файлы /private/var/folders"),
              ("/private/var/vm", "swap и образ сна /private/var/vm"), ("/Users/Shared", "/Users/Shared")]
     whole = [(p, label) for p, label in whole if os.path.isdir(p)]
@@ -626,28 +823,72 @@ def disk_top():
     print(paint("Глубже: mnrh disk top ~/Library. Что можно почистить: mnrh disk", "2"))
 
 
-if args[:1] == ["top"]:
-    disk_top()
-    sys.exit(0)
+def scan_disk():
+    global items, safe, review, busy
+    items.clear()
+    covered.clear()
+    group_hints.clear()
+    for scan in (scan_ides, scan_build_outputs, scan_gradle, scan_konan, scan_simple_caches, scan_extra_caches,
+                 scan_brew, scan_dev_caches, scan_downloads, scan_orphans, scan_simulators, scan_avds,
+                 scan_archives, scan_app_caches):
+        scan()
+    measure_items()
 
-for scan in (scan_ides, scan_build_outputs, scan_gradle, scan_konan, scan_simple_caches, scan_brew, scan_dev_caches,
-             scan_downloads, scan_orphans, scan_simulators, scan_devices, scan_avds, scan_archives, scan_app_caches):
-    scan()
 
-with ThreadPoolExecutor(max_workers=8) as pool:
-    pending = {it: [pool.submit(du_bytes, p) for p in it.paths] for it in items if it.size is None}
-    for it, futs in pending.items():
-        it.size = sum(f.result() for f in futs)
+def measure_items(scoped=False):
+    global items, safe, review, busy
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = {it: [pool.submit(du_bytes, p) for p in it.paths] for it in items if it.size is None}
+        for it, futs in pending.items():
+            it.size = sum(f.result() for f in futs)
 
-items = [it for it in items if it.size and it.size >= MIN_SHOW]
-safe = sorted((i for i in items if i.level == SAFE), key=lambda i: -i.size)
-review = sorted((i for i in items if i.level == REVIEW), key=lambda i: -i.size)
-busy = {id(it): app_running(it.app) for it in items if it.app}
+    items = [it for it in items if scoped or it.size >= MIN_SHOW or (it.action and not it.paths)]
+    safe = sorted((i for i in items if i.level == SAFE), key=lambda i: -i.size)
+    review = sorted((i for i in items if i.level == REVIEW), key=lambda i: -i.size)
+    running = {app: app_running(app) for app in {it.app for it in items if it.app}}
+    busy = {id(it): running[it.app] for it in items if it.app}
+
+
+def scoped_clean(scope, options):
+    allowed = {"gradle": ("--builds",), "sim": ("--runtimes",), "kotlin": ()}
+    dry = clean_options(options, *allowed[scope])
+    items.clear()
+    covered.clear()
+    group_hints.clear()
+    if scope == "gradle":
+        scan_gradle(versions_only=True)
+        if "--builds" in options:
+            scan_build_outputs(gradle_only=True)
+    elif scope == "kotlin":
+        scan_konan()
+    else:
+        try:
+            scan_sim_data("--runtimes" in options)
+        except OSError as err:
+            sys.exit(f"Проверка симуляторов не удалась · {err}")
+    measure_items(scoped=True)
+    if not items:
+        print("Удалять нечего.")
+        return
+    for it in items:
+        print(f"  {human(it.size)}  {label_of(it)}")
+    pending = plan(items)
+    if dry:
+        return
+    if not pending:
+        sys.exit("Все пункты пропущены.")
+    if confirm("Удалить перечисленное?", has_flag(options, "-y", "--yes")):
+        sys.exit(run_cleanup(pending, skipped=len(items) - len(pending)))
+    print("Отменено.")
 
 
 def app_name(it):
+    if it.app == "Xcode":
+        return "Xcode или дождись завершения сборки"
     if it.app == "gradle":
-        return "демоны Gradle (mnrh killdaemons stop)"
+        return "демоны Gradle (mnrh ram clean --daemons)"
+    if it.app == "android-images":
+        return "Android Emulator"
     if it.app.startswith("avd:"):
         return f"эмулятор {it.app[4:]}"
     return it.app
@@ -702,54 +943,94 @@ def show(title, group, parts_shown=SHOW_PARTS):
         rest = parts[parts_shown:]
         if rest:
             print(paint(f"    {'':>9}  и еще {len(rest)} на {human(sum(p.size for p in rest))}", "2"))
-    print(paint(f"  {human(sum(i.size for i in group)):>9}  итого", "1") + "\n")
+    print(paint(f"  {human(sum(i.size for i in group)):>9}  сумма размеров", "1") + "\n")
 
 
-def remove_path(path):
-    """Удаляет в домашней папке, во временных папках пользователя и в /private/tmp, больше нигде."""
-    real = os.path.realpath(path)
-    if any(real.startswith(root + os.sep) for root in (USER_CACHE, USER_TEMP, "/private/tmp")):
-        if os.path.islink(path) or os.path.isfile(path):
-            os.unlink(path)
-        else:
-            shutil.rmtree(path, ignore_errors=True)
-    else:
-        remove_under_home(path)
+def guard_reason(it, opened):
+    if not it.guard:
+        return ""
+    kind, base = it.guard
+    if not all(dt.direct_path(path, base) for path in it.paths):
+        return "путь изменился или ведёт через ссылку"
+    if dt.in_use(it.paths, opened):
+        return "есть открытые файлы" if opened is not None else "не удалось проверить открытые файлы"
+    if kind == "orphan" and (not set(it.paths) <= set(orphan_paths())
+                             or any(time.time() - last_change(p) < RECENT_DAYS * 86400 for p in it.paths)):
+        return "данные изменились или приложение установлено"
+    if kind == "temp" and not all(dt.stale_temp(path) for path in it.paths):
+        return "временные файлы ещё используются или изменились"
+    if kind == "project" and not all(dt.ignored_output(base, path) for path in it.paths):
+        return "состав проекта изменился, проверь Git"
+    if kind == "updates" and not set(it.paths).issubset(dt.unity_duplicates(base)):
+        return "набор дубликатов изменился"
+    return ""
 
 
 def remove(it):
     if it.action:
-        return it.action() is not False
-    for p in it.paths:
-        remove_path(p)
-    return True
+        if it.action() is False:
+            raise OSError("команда завершилась с ошибкой")
+        for path in it.paths:
+            dt.check_absent(path)
+    else:
+        for path in it.paths:
+            dt.remove_checked(path, (HOME, USER_CACHE, USER_TEMP, "/private/tmp"))
 
 
-def run_cleanup(chosen):
-    _, _, before = shutil.disk_usage("/System/Volumes/Data")
-    done, header = 0, None
-    counts = {}
+def plan(chosen):
+    opened = dt.open_paths() if any(it.guard for it in chosen) else None
+    pending = []
     for it in chosen:
-        counts[it.group] = counts.get(it.group, 0) + 1
+        if app_running(it.app) or blocked(it) or guard_reason(it, opened):
+            print(paint(f"  Пропущено · {label_of(it)} · занят или не удалось проверить", "33"))
+        else:
+            pending.append(it)
+    trash = sum(it.size for it in pending if it.group in TO_TRASH)
+    direct = [it for it in pending if it.group not in TO_TRASH]
+    raw = sum(it.size for it in direct)
+    title = "Сумма размеров" if audit else "Всего к удалению"
+    print(paint(f"{title}  {dt.gb(raw)}", "1;36"), flush=True)
+    if trash:
+        print(f"Отдельно в Корзину  {dt.gb(trash)} · место освободится после её очистки")
+    if raw >= MIN_SHOW:
+        try:
+            size = dt.estimate([p for it in direct for p in it.paths])
+            size += sum(it.size for it in direct if not it.paths)
+            print(f"Оценка без повторного учёта клонов APFS  {dt.gb(size)}")
+        except OSError:
+            print("Не удалось проверить все клоны APFS, показана сумма размеров.")
+        print(paint("Из-за снимков и общих блоков фактически может освободиться меньше.", "2"))
+    return pending
+
+
+def run_cleanup(chosen, skipped=0):
+    opened = dt.open_paths() if any(it.guard for it in chosen) else None
+    sys.stdout.flush()
+    before = shutil.disk_usage(VOLUME)
+    done = failed = trashed = 0
     for it in chosen:
-        grouped = it.group and counts[it.group] > 1
-        if grouped and it.group != header:
-            print(f"  {it.group}")
-        header = it.group if grouped else None
-        pad = "    " if grouped else "  "
-        name = it.label if grouped else label_of(it)
-        if blocked(it) and app_running(it.app):
-            print(f"{pad}{paint('пропущено', '33')}: {name}, закрой {app_name(it)} и повтори")
+        name = label_of(it)
+        try:
+            reason = f"закрой {app_name(it)}" if app_running(it.app) else guard_reason(it, opened)
+            if reason:
+                print(f"  {paint('пропущено', '33')} · {name} · {reason}")
+                skipped += 1
+                continue
+            remove(it)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            failed += 1
+            print(f"  {paint('✗ ошибка', '31')} · {name} · {error}")
             continue
-        ok = remove(it)
-        done += ok
-        print(f"{pad}{paint('✓', '32') if ok else paint('✗ не вышло:', '31')} {name}")
-    after = shutil.disk_usage("/System/Volumes/Data")[2]
-    print(f"\nСвободно: {human(before)} → " + paint(human(after), "1;32") +
-          paint(f" (+{human(max(after - before, 0))})", "32"))
-    trashed = sum(it.size for it in chosen if it.group in TO_TRASH and not os.path.lexists(it.paths[0]))
+        if it.group in TO_TRASH:
+            trashed += it.size
+        done += 1
+        print(f"  {paint('✓', '32')} {name}", flush=True)
+    after = shutil.disk_usage(VOLUME)
+    print(f"\nВыполнено {done} · пропущено {skipped} · ошибок {failed}")
+    print(paint(dt.space_report(before, after), "1"))
     if trashed:
-        print(paint(f"В Корзину ушло {human(trashed)}, это место освободится, когда очистишь Корзину.", "2"))
+        print(f"В Корзине ещё {dt.gb(trashed)}. Место освободится после её очистки.")
+    return 1 if failed or skipped else 0
 
 
 def ordered(group):
@@ -782,8 +1063,10 @@ def choose(previous=None):
         marked = {i for i, it in enumerate(order) if it is not None and it in previous}
 
     def summary(marks):
-        total = sum(order[i].size for i in marks if order[i] is not None)
-        return f"отмечено {len(marks)} · {human(total)}"
+        selected = [order[i] for i in marks if order[i] is not None and not blocked(order[i])]
+        trash = sum(it.size for it in selected if it.group in TO_TRASH)
+        total = sum(it.size for it in selected) - trash
+        return f"удалить {dt.gb(total)}" + (f" · в Корзину {dt.gb(trash)}" if trash else "")
 
     picked = pick_many(rows, title="\x1b[1;35mmnrh disk\x1b[0m  \x1b[2mчто удалить?\x1b[0m", marked=marked, summary=summary)
     if picked is None:
@@ -791,63 +1074,96 @@ def choose(previous=None):
     return [order[i] for i in sorted(picked) if order[i] is not None]
 
 
-total, used_b, free_before = shutil.disk_usage("/System/Volumes/Data")
-snapshots = [l for l in run(["tmutil", "listlocalsnapshots", "/"], timeout=20).splitlines() if "TimeMachine" in l]
-print(f"Свободно {human(free_before)} из {human(total)}")
-if snapshots:
-    print(paint(f"Локальных снимков Time Machine {len(snapshots)}. Их место macOS освободит сама, когда диск "
-                "заполнится, удалить сразу можно командой tmutil thinlocalsnapshots / 999999999999 4", "2"))
-print()
-if not apply:
-    show("Безопасно, пересоздается само:", safe)
-    show("Осознанно, прочитай пояснение:", review)
-
-if not safe and not review:
-    print("Чистить нечего.")
-    sys.exit(0)
-if not apply:
-    print(paint("Выбрать и удалить: mnrh disk clean", "2"))
-    sys.exit(0)
-
-interactive = sys.stdin.isatty() and sys.stdout.isatty() and not assume_yes
-if not interactive:
-    if not assume_yes:
-        print("Не терминал, выбрать нельзя. Удалить только безопасное без вопросов: mnrh disk clean -y")
-        sys.exit(2)
-    preset = [it for it in safe if it.marked]
-    if not preset:
-        print("Безопасно удалять нечего.")
+def main():
+    dry = clean_options(args[1:]) if apply else False
+    if args[:1] == ["top"]:
+        disk_top()
         sys.exit(0)
-    show("Удаляю безопасное:", preset)
-    run_cleanup(ordered(preset))
-    sys.exit(0)
+    if audit and set(args[1:]) - {"--apply", "-y", "--yes"}:
+        sys.exit("Неизвестные параметры disk audit")
+    if not apply and not audit and args not in ([], ["status"]):
+        sys.exit("Неизвестные параметры disk. Справка · mnrh disk -h")
 
-from menu import choice
-
-chosen = None
-while True:
-    chosen = choose(chosen)
-    if not chosen:
-        print("Ничего не удалено.")
-        sys.exit(0)
-    size = sum(i.size for i in chosen)
-    print(paint(f"\nУдалю {len(chosen)}, ", "1;34") + paint(human(size), "1;36") + paint(":", "1;34"))
-    for size_, it, gtitle, parts in entries(chosen):
-        if it:
-            warn = paint(f"  {hint_of(it)}", "2") if it.level == REVIEW and hint_of(it) else ""
-            print(f"  {size_col(size_)}  {label_of(it)}{warn}")
-            continue
-        hint = group_hints.get(gtitle)
-        warn = paint(f"  {hint}", "2") if parts[0].level == REVIEW and hint else ""
-        print(f"  {size_col(size_)}  {gtitle}{warn}")
-        for p in parts:
-            print(f"    {paint(f'{human(p.size):>9}', '2')}  {p.label}")
+    if sys.stdout.isatty():
+        print(paint("Проверяю сборки, кеши и занятые файлы…", "2"), flush=True)
+    scan_disk()
+    total, _, free_before = shutil.disk_usage(VOLUME)
+    snapshots = [l for l in run(["tmutil", "listlocalsnapshots", "/"], timeout=20).splitlines() if "TimeMachine" in l]
+    print(f"Свободно {dt.gb(free_before)} из {dt.gb(total)}")
+    if snapshots:
+        print(paint(f"Локальных снимков Time Machine {len(snapshots)}. Их место macOS освобождает по мере необходимости.", "2"))
     print()
-    answer = choice("Удалить?", [("go", "Удалить", "yд"), ("back", "← К списку", "nн"), ("quit", "Выйти", "qй")],
-                    default=1, back="back")
-    if answer == "go":
-        break
-    if answer == "quit":
-        print("Ничего не удалено.")
+    if not apply:
+        show("Безопасно, пересоздается само:", safe)
+        show("Осознанно, прочитай пояснение:", review, len(review) if audit else SHOW_PARTS)
+        if audit:
+            if items:
+                print(paint("Оценка для всех доступных пунктов без системных папок", "1;34"))
+                plan(items)
+                print()
+            disk_audit()
+
+    if not safe and not review:
+        print("Чистить нечего.")
         sys.exit(0)
-run_cleanup(ordered(chosen))
+    if not apply:
+        print(paint("Выбрать и удалить: mnrh disk clean", "2"))
+        sys.exit(0)
+
+    if dry:
+        preset = [it for it in safe if it.marked]
+        show("Предпросмотр без удаления", preset)
+        plan(ordered(preset))
+        return
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and not assume_yes
+    if not interactive:
+        if not assume_yes:
+            print("Не терминал, выбрать нельзя. Удалить только безопасное без вопросов: mnrh disk clean -y")
+            sys.exit(2)
+        preset = [it for it in safe if it.marked]
+        if not preset:
+            print("Безопасно удалять нечего.")
+            sys.exit(0)
+        show("Предварительно отмечено:", preset)
+        pending = plan(ordered(preset))
+        if not pending:
+            print("Нет доступных пунктов. Ничего не удалено.")
+            sys.exit(0)
+        sys.exit(run_cleanup(pending, skipped=len(preset) - len(pending)))
+
+    from menu import choice
+
+    chosen = None
+    while True:
+        chosen = choose(chosen)
+        if not chosen:
+            print("Ничего не удалено.")
+            sys.exit(0)
+        print(paint(f"\nВыбрано пунктов  {len(chosen)}", "1;34"))
+        for size_, it, gtitle, parts in entries(chosen):
+            if it:
+                warn = paint(f"  {hint_of(it)}", "2") if it.level == REVIEW and hint_of(it) else ""
+                print(f"  {size_col(size_)}  {label_of(it)}{warn}")
+                continue
+            hint = group_hints.get(gtitle)
+            warn = paint(f"  {hint}", "2") if parts[0].level == REVIEW and hint else ""
+            print(f"  {size_col(size_)}  {gtitle}{warn}")
+            for p in parts:
+                print(f"    {paint(f'{human(p.size):>9}', '2')}  {p.label}")
+        print()
+        pending = plan(chosen)
+        if not pending:
+            print("Все выбранные пункты заняты. Ничего не удалено.")
+            sys.exit(0)
+        answer = choice("Удалить?", [("go", "Удалить", "yд"), ("back", "← К списку", "nн"), ("quit", "Выйти", "qй")],
+                        default=1, back="back")
+        if answer == "go":
+            break
+        if answer == "quit":
+            print("Ничего не удалено.")
+            sys.exit(0)
+    sys.exit(run_cleanup(pending, skipped=len(chosen) - len(pending)))
+
+
+if __name__ == "__main__":
+    main()

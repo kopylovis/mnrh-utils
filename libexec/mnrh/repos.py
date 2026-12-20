@@ -3,7 +3,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import BAD, DEV, OK, WARN, has_flag, paint, projects, run, tilde
+from mnrhlib import BAD, DEV, OK, WARN, has_flag, paint, projects, checked, run, tilde
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help"):
@@ -15,7 +15,7 @@ fetch = has_flag(args, "--fetch")
 
 
 def git(repo, *cmd, timeout=30):
-    return run(["git", "-C", repo, *cmd], timeout=timeout).strip()
+    return checked(["git", "-C", repo, *cmd], timeout=timeout).strip()
 
 
 def count(repo, *rev):
@@ -23,11 +23,11 @@ def count(repo, *rev):
     return int(out) if out.isdigit() else 0
 
 
-def inspect(repo):
+def inspect_one(repo):
     if fetch:
         git(repo, "fetch", "--all", "--prune", "--quiet", timeout=120)
     branch = git(repo, "branch", "--show-current") or "(detached)"
-    upstream = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    upstream = run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).strip()
     problems, warnings = [], []
 
     if not upstream and branch != "(detached)":
@@ -65,18 +65,35 @@ def inspect(repo):
         warnings.append(f"stash: {stashes}")
 
     others = []
-    for b in git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines():
+    local = git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads")
+    pending = {}
+    for line in local.splitlines():
+        b, tip = line.rsplit(" ", 1)
         if b == branch:
             continue
-        n = count(repo, b, "--not", "--remotes")
-        if n:
-            others.append(f"{b} ({n})")
+        if tip not in pending:
+            pending[tip] = count(repo, tip, "--not", "--remotes")
+        if pending[tip]:
+            others.append(f"{b} ({pending[tip]})")
 
-    last = git(repo, "log", "-1", "--format=%cr")
+    if others:
+        warnings.append("не отправлены другие ветки")
+    last = run(["git", "-C", repo, "log", "-1", "--format=%cr"]).strip()
     return os.path.basename(repo), branch, problems, warnings, others, last
 
 
-repos = projects()
+def inspect(repo):
+    try:
+        name, branch, problems, warnings, others, last = inspect_one(repo)
+    except OSError as err:
+        op = "fetch или проверка" if fetch else "проверка"
+        name, branch, problems, warnings, others, last = os.path.basename(repo), "?", [f"сбой · {op} · {err}"], [], [], ""
+    if os.path.isfile(os.path.join(repo, ".git")):
+        name += " [worktree]"
+    return name, branch, problems, warnings, others, last
+
+
+repos = projects(include_worktrees=True)
 if not repos:
     print(f"В {tilde(DEV)} нет git-репозиториев.")
     sys.exit(0)
@@ -101,3 +118,6 @@ print()
 print(f"Проектов: {len(results)}, требуют внимания: {total_bad + total_warn}")
 if not fetch:
     print(paint("Сверено с последним fetch. Свежие данные: mnrh repos --fetch", "2"))
+
+if any(any(msg.startswith("сбой") for msg in row[2]) for row in results):
+    sys.exit(1)

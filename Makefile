@@ -13,6 +13,13 @@ uninstall:
 	@echo "mnrh удалён из $(BIN)"
 
 test:
+	@/usr/bin/python3 -B tests/run.py
+
+.PHONY: test-local
+test-local:
+	@/usr/bin/python3 -B tests/test_disk.py
+	@/usr/bin/python3 -B tests/test_ram.py
+	@/usr/bin/python3 -B tests/test_audit.py
 	@bash -n bin/mnrh
 	@for f in libexec/mnrh/*.sh; do bash -n "$$f" || exit 1; done
 	@for f in libexec/mnrh/*.py libexec/mnrh/lib/*.py; do /usr/bin/python3 -m py_compile "$$f" || exit 1; done
@@ -20,10 +27,10 @@ test:
 	@./bin/mnrh help -a >/dev/null
 	@MNRH_NO_MENU=1 ./bin/mnrh >/dev/null
 	@./bin/mnrh path clean -n >/dev/null
-	@for c in $$(ls libexec/mnrh | sed 's/\..*//' | grep -v '^lib$$'); do grep -q "	$$c	" share/mnrh/commands.tsv || { echo "нет в commands.tsv: $$c"; exit 1; }; done
+	@for c in $$(ls libexec/mnrh | sed 's/\..*//' | grep -Ev '^(lib|__pycache__)$$'); do grep -q "	$$c	" share/mnrh/commands.tsv || { echo "нет в commands.tsv: $$c"; exit 1; }; done
 	@awk -F'\t' '!/^#/ && $$1 != "-" && $$4 ~ /;;/ { n = split($$4, a, ";;"); for (i = 1; i <= n; i++) if (a[i] ~ /^\|/) { print "в commands.tsv у " $$2 " действие без имени"; bad = 1 } } END { exit bad }' share/mnrh/commands.tsv
 	@/usr/bin/python3 libexec/mnrh/lib/launcher.py actions share/mnrh/commands.tsv outdated </dev/null; test $$? -eq 3
-	@/usr/bin/python3 libexec/mnrh/lib/launcher.py actions share/mnrh/commands.tsv ports </dev/null; test $$? -eq 3
+	@./bin/mnrh help -a | grep -q "mnrh ports"
 	@./bin/mnrh help | grep -q 'mnrh <команда>       без аргументов'
 	@./bin/mnrh --version >/dev/null
 	@./bin/mnrh ram -n 1 >/dev/null
@@ -33,7 +40,7 @@ test:
 	@./bin/mnrh kotlin -h | grep -q 'kotlin update'
 	@./bin/mnrh kotlin status >/dev/null
 	@./bin/mnrh kotlin update </dev/null >/dev/null 2>&1; test $$? -eq 2
-	@MNRH_PROJECTS=/var/empty ./bin/mnrh kotlin update --all -y | grep -q 'Все проекты уже'
+	@MNRH_PROJECTS=/var/empty ./bin/mnrh kotlin update --all -y --version 2.0.0 | grep -q 'Все проекты уже'
 	@./bin/mnrh build-tools -h | grep -q 'build-tools update'
 	@./bin/mnrh build-tools status >/dev/null
 	@./bin/mnrh build-tools update </dev/null >/dev/null 2>&1; rc=$$?; test $$rc -eq 2 -o $$rc -eq 0
@@ -42,6 +49,8 @@ test:
 	@./bin/mnrh kd -h >/dev/null
 	@./bin/mnrh ram -h >/dev/null
 	@./bin/mnrh ram clean -h >/dev/null
+	@./bin/mnrh ram audit >/dev/null
+	@! ./bin/mnrh ram clean --unknown >/dev/null 2>&1
 	@./bin/mnrh fix -h >/dev/null
 	@./bin/mnrh sleep -h >/dev/null
 	@./bin/mnrh ssh -h >/dev/null
@@ -57,7 +66,7 @@ test:
 	@./bin/mnrh uninstall --orphans -n >/dev/null
 	@! ./bin/mnrh uninstall no-such-app-mnrh -n >/dev/null 2>&1
 	@./bin/mnrh ports >/dev/null
-	@./bin/mnrh ports kill 1 >/dev/null
+	@./bin/mnrh ports kill invalid >/dev/null 2>&1; test $$? -ne 0
 	@! ./bin/mnrh ssh nothing >/dev/null
 	@./bin/mnrh sleep >/dev/null
 	@./bin/mnrh sleep status >/dev/null
@@ -67,14 +76,16 @@ test:
 	@./bin/mnrh scroll status >/dev/null
 	@! ./bin/mnrh scroll nothing >/dev/null
 	@swiftc -typecheck -swift-version 5 share/mnrh/scroll/main.swift
+	@swiftc -typecheck -swift-version 5 share/mnrh/nomusic/main.swift
 	@./bin/mnrh tossling -h | grep -q Tossling
 	@./bin/mnrh tossy -h | grep -q Tossling
 	@./bin/mnrh clip -h | grep -q Tossling
 	@PATH=/usr/bin:/bin HOME=/nonexistent ./bin/mnrh tossling -h | grep -q 'отдельная программа'
 	@./bin/mnrh alert -h | grep -q "alert run"
-	@./bin/mnrh alert status </dev/null >/dev/null || true
+	@./bin/mnrh alert status </dev/null >/dev/null 2>&1; rc=$$?; test $$rc -le 1
 	@LC_ALL=ru_RU.UTF-8 ./bin/mnrh ram </dev/null >/dev/null
-	@LC_ALL=ru_RU.UTF-8 ./bin/mnrh doctor </dev/null >/dev/null
+	@report=$$(LC_ALL=ru_RU.UTF-8 ./bin/mnrh doctor </dev/null); rc=$$?; \
+		test $$rc -le 1 && printf '%s\n' "$$report" | grep -Eq '^Проблем: [0-9]+, предупреждений: [0-9]+$$'
 	@./bin/mnrh fix scroll -h >/dev/null
 	@! ./bin/mnrh fix nothing >/dev/null
 	@./bin/mnrh killdaemons -h >/dev/null
@@ -111,5 +122,4 @@ test:
 	@MNRH_PROJECTS=/var/empty ./bin/mnrh deps nope >/dev/null; test $$? -eq 1
 	@MNRH_AGENTMEISTER=/bin/echo ./bin/mnrh agentmeister setup --country KZ | grep -qx 'setup --country KZ'
 	@MNRH_AGENTMEISTER=/bin/echo ./bin/mnrh claude setup | grep -qx 'setup'
-	@find libexec -name __pycache__ -type d -exec rm -rf {} +
 	@echo "все проверки пройдены"
