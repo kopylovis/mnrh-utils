@@ -1,5 +1,4 @@
 import glob
-import json
 import os
 import plistlib
 import re
@@ -134,46 +133,14 @@ def check_shell():
 def check_links():
     section("Ссылки")
     found = []
-    for base in (os.path.join(HOME, ".local/bin"), os.path.join(HOME, ".claude/skills"), "/opt/homebrew/bin"):
+    for base in (os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin"):
         for p in glob.glob(os.path.join(base, "*")) + glob.glob(os.path.join(base, ".*")):
             if os.path.islink(p) and not os.path.exists(p):
                 found.append(p)
     for p in found:
         item("warn", f"битая ссылка {tilde(p)} -> {tilde(os.readlink(p))}", f"rm {tilde(p)}")
     if not found:
-        item("ok", "битых ссылок в ~/.local/bin, ~/.claude/skills и Homebrew нет")
-
-
-def check_claude():
-    section("Claude Code")
-    cfg_path = os.path.join(HOME, ".claude.json")
-    if not os.path.exists(cfg_path):
-        item("ok", "~/.claude.json нет")
-        return
-    mode = os.stat(cfg_path).st_mode & 0o777
-    try:
-        cfg = json.load(open(cfg_path, encoding="utf-8"))
-    except (OSError, ValueError):
-        item("bad", "~/.claude.json не читается как JSON")
-        return
-    has_secret = "Bearer" in json.dumps(cfg.get("mcpServers", {}))
-    if mode & 0o077 and has_secret:
-        item("bad", f"~/.claude.json с токенами читается другими пользователями ({oct(mode)})", "chmod 600 ~/.claude.json")
-    broken = []
-    for name, srv in cfg.get("mcpServers", {}).items():
-        cmd = srv.get("command")
-        if cmd and cmd.startswith("/") and not os.path.exists(cmd):
-            broken.append(name)
-    for name in broken:
-        item("warn", f"MCP-сервер {name}: команда не существует", f"claude mcp remove {name} --scope user")
-    dead_projects = [k for k in cfg.get("projects", {}) if not os.path.isdir(k)]
-    if dead_projects:
-        item("warn", f"в реестре проектов {len(dead_projects)} записей на несуществующие каталоги")
-    dead_repos = sum(1 for v in cfg.get("githubRepoPaths", {}).values() for p in v if not os.path.isdir(p))
-    if dead_repos:
-        item("warn", f"в карте репозиториев {dead_repos} мёртвых путей")
-    if not broken and not dead_projects and not dead_repos and not (mode & 0o077 and has_secret):
-        item("ok", f"конфиг в порядке, MCP-серверов: {len(cfg.get('mcpServers', {}))}")
+        item("ok", "битых ссылок в ~/.local/bin и Homebrew нет")
 
 
 def program_of(plist):
@@ -292,7 +259,7 @@ def check_full():
             item("bad", f"Не удалось проверить зависимости Homebrew · {err}")
 
 
-for fn in (check_disk, check_memory, check_shell, check_links, check_claude, check_launchd, check_security, check_battery):
+for fn in (check_disk, check_memory, check_shell, check_links, check_launchd, check_security, check_battery):
     fn()
 if full:
     check_full()

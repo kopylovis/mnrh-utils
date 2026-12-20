@@ -1,20 +1,11 @@
-"""Список команд по группам и меню mnrh (share/mnrh/commands.tsv).
-
-launcher.py help <реестр> "<команды>" <версия> [all]  — список по группам
-launcher.py menu <реестр> "<команды>" <версия>        — меню; выбор печатает аргументы в stdout
-launcher.py actions <реестр> <команда> [позиция]     — меню действий одной команды; печатает «позиция\tаргументы»,
-                                                       код 3 — у команды меньше двух действий, меню не нужно
-"""
+"""Главное меню, подменю команд и справка по share/mnrh/commands.tsv."""
 import os
 import shlex
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import menu as menu_lib
 from menu import Quit, Screen, run_framed, show_output, width
-
-menu_lib.BRAND = "mnrh"
 
 TTY = sys.stdout.isatty()
 
@@ -27,7 +18,7 @@ def subtitle(text):
     return f"\033[1;34m{text}\033[0m" if TTY else text
 
 
-def load(registry, have, full=False, direct=False):
+def load(registry, have):
     """[(группа, имя, описание, [(аргументы, что делает)])] — только команды, которые есть."""
     have = have.split()
     items, seen = [], set()
@@ -37,12 +28,6 @@ def load(registry, have, full=False, direct=False):
             if line.startswith("#") or len(cols) < 3 or cols[1] not in have:
                 continue
             seen.add(cols[1])
-            if cols[0] == "По имени" and not (full or direct):
-                continue
-            if cols[0] == "-":
-                if not full:
-                    continue
-                cols[0] = "Совместимость"
             actions = []
             for part in (cols[3].split(";;") if len(cols) > 3 and cols[3] else []):
                 a, _, label = part.partition("|")
@@ -75,46 +60,16 @@ def show_help(items, version, full):
     print("  mnrh <команда> -h    справка по команде")
 
 
-def ask(action, screen=None, title="", note=()):
-    """«kill <порт>» -> спросить порт. На полноэкранном меню строка ввода в той же рамке, без него вопрос идет
-    через терминал: stdout занят выбором. Пустой ответ или Esc: None."""
+def ask(action, screen, title="", note=()):
     if "<" not in action:
         return shlex.split(action)
-    if screen is None:
-        return prompt_tty(action)
     out = []
     for p in shlex.split(action.replace("<", "'<").replace(">", ">'")):
         if p.startswith("<") and p.endswith(">"):
             value = screen.ask(p[1:-1], title=title, note=note)
             if not value or not value.strip():
                 return None
-            try:
-                out.extend(shlex.split(value) if p == "<команда>" else [value])
-            except ValueError:
-                return None
-        else:
-            out.append(p)
-    return out
-
-
-def prompt_tty(action):
-    with open("/dev/tty", "w") as w, open("/dev/tty") as r:
-        return prompt(action, w, r)
-
-
-def prompt(action, tty, answers):
-    out = []
-    for p in shlex.split(action.replace("<", "'<").replace(">", ">'")):
-        if p.startswith("<") and p.endswith(">"):
-            tty.write(f"{p[1:-1]}: ")
-            tty.flush()
-            value = answers.readline().strip()
-            if not value:
-                return None
-            try:
-                out.extend(shlex.split(value) if p == "<команда>" else [value])
-            except ValueError:
-                return None
+            out.append(value)
         else:
             out.append(p)
     return out
@@ -125,10 +80,10 @@ def dim(text):
 
 
 # значки только шириной в две клетки и без VS16, иначе едут рамки меню
-ICONS = {"agentmeister": "🤖", "repos": "📚", "deps": "📦", "ssh": "🔑", "alert": "📣", "init": "🧰", "ram": "🧠",
-         "disk": "💽", "gradle": "🐘", "kotlin": "🟣", "build-tools": "🔨", "sim": "📱", "killdaemons": "💀",
+ICONS = {"ssh": "🔑", "ram": "🧠",
+         "disk": "💽", "gradle": "🐘", "kotlin": "🟣", "build-tools": "🔨", "sim": "📱",
          "doctor": "🏥", "fix": "🔧", "path": "🧭", "outdated": "⏰", "login": "🚪", "sleep": "😴", "scroll": "🐭",
-         "nomusic": "🔇", "tossling": "📋", "uninstall": "🧹", "ports": "🔌", "todo": "📝", "shot": "📸"}
+         "nomusic": "🔇", "uninstall": "🧹", "ports": "🔌"}
 
 
 def icon(name):
@@ -161,8 +116,6 @@ def action_info(name, desc, action):
     return lines
 
 
-# эти команды запускают Claude Code: ему нужен настоящий терминал, их запускает bin/mnrh после меню
-OUTSIDE = {"agentmeister", "claude"}
 MNRH = os.path.join(menu_lib.ROOT, "bin", "mnrh")
 
 
@@ -173,12 +126,10 @@ def run_here(screen, name, rest):
     code, out = run_framed(screen, [MNRH, name] + rest, title, env=dict(os.environ, MNRH_NO_MENU="1"))
     if code == 130:
         return False
-    if restart_pending():
-        return False
     if show_output(screen, out, title, code):
         return True
     screen.close()
-    with open("/dev/tty", "w") as tty:  # stdout занят ответом для bin/mnrh
+    with open("/dev/tty", "w") as tty:
         tty.write(f"\x1b[2m$ {title}\x1b[0m\n")
         text = out.plain()
         if text:
@@ -201,7 +152,8 @@ def pick_action(screen, name, desc, actions, back, at=0):
             return at, rest
 
 
-def menu(items, version, at=0):
+def menu(items):
+    at = 0
     rows, index, group = [], [], None
     for k, (g, name, desc, _) in enumerate(items):
         if g != group:
@@ -230,8 +182,6 @@ def menu(items, version, at=0):
                 rest = None if got is None else got[1]
             if rest is None:
                 continue
-            if name in OUTSIDE:
-                return at, [name] + rest
             if not run_here(screen, name, rest):
                 return None
     except (Quit, KeyboardInterrupt, EOFError):
@@ -241,76 +191,36 @@ def menu(items, version, at=0):
 
 
 def main():
-    if sys.argv[1:2] == ["after"]:
-        return after(sys.argv[2] if len(sys.argv) > 2 else "0")
-    if sys.argv[1:2] == ["actions"]:
-        return actions(*sys.argv[2:5])
-    mode, registry, have, version = sys.argv[1:5]
-    items = load(registry, have, full=mode == "help" and sys.argv[5:6] == ["all"])
+    mode, registry, arg = sys.argv[1:4]
+    if mode == "actions":
+        return actions(registry, arg)
+    items = load(registry, arg)
     if mode == "help":
-        show_help(items, version, len(sys.argv) > 5 and sys.argv[5] == "all")
-        return 0
-    try:
-        at = int(sys.argv[5]) if len(sys.argv) > 5 else 0
-    except ValueError:
-        at = 0
-    picked = menu(items, version, at)
-    if not picked:
-        return 1
-    at, choice = picked
-    print(f"{at}\t" + " ".join(shlex.quote(a) for a in choice))
+        show_help(items, sys.argv[4], sys.argv[5:6] == ["all"])
+    else:
+        menu(items)
     return 0
 
 
-def actions(registry, name, at="0"):
-    found = [(d, a) for _, n, d, a in load(registry, name, direct=True) if n == name]
+def actions(registry, name):
+    found = [(d, a) for _, n, d, a in load(registry, name) if n == name]
     if not found or len(found[0][1]) < 2:
         return 3
     desc, acts = found[0]
-    try:
-        at = int(at)
-    except ValueError:
-        at = 0
+    at = 0
     screen = Screen()
     try:
         while True:
             got = pick_action(screen, name, desc, acts, back="выход", at=at)
             if got is None:
-                return 1
+                return 0
             at = got[0]
-            if name in OUTSIDE:
-                break
             if not run_here(screen, name, got[1]):
-                return 1
+                return 0
     except (Quit, KeyboardInterrupt, EOFError):
-        return 1
+        return 0
     finally:
         screen.close()
-    print(f"{got[0]}\t" + " ".join(shlex.quote(a) for a in got[1]))
-    return 0
-
-
-def restart_pending():
-    try:
-        job = os.path.join(os.path.expanduser("~"), ".cache", "mnrh", "restart", os.path.basename(os.ttyname(0)))
-        return time.time() - os.path.getmtime(job) < 120
-    except OSError:
-        return False
-
-
-def after(rc):
-    if restart_pending():
-        return 1
-    if rc == "130":
-        return 1
-    from menu import choice
-    head = "\x1b[32m✓ Готово\x1b[0m" if rc in ("0", "") else f"\x1b[33m! Завершилось с кодом {rc}\x1b[0m"
-    try:
-        print()
-        answer = choice(head, [("menu", "↩ В меню", ""), ("quit", "Выйти", "qй")], default=0, back="quit", esc="выход")
-    except OSError:
-        return 1
-    return 0 if answer == "menu" else 1
 
 
 if __name__ == "__main__":

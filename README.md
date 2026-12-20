@@ -8,16 +8,11 @@
 `mnrh help` — список по группам, `mnrh help -a` — с описаниями. Группы, описания и действия
 меню — в `share/mnrh/commands.tsv`.
 
-В разделе «Разработка» оставлена только `ssh`. Команды `agentmeister`, `repos`, `deps`,
-`alert` и `init` доступны по имени и в полной справке `mnrh help -a`.
-Например, `mnrh repos` открывает подменю, а `mnrh repos status` сразу показывает отчёт.
-
 Меню занимает весь экран. Слева команды в рамке, справа описание выбранной и ее действия, Tab
-прячет описание. Действия команды и строка для значения (`<текст>`, `<порт>`) открываются на том же
+прячет описание. Действия команды и строка для значения (`<имя>`, `<порт>`) открываются на том же
 экране, Esc возвращает на шаг назад, Ctrl+C выходит. `MNRH_PLAIN_MENU=1` оставляет списки в строку.
 Выбранная команда тоже выполняется в рамке: вывод с цветами, ее списки и вопросы на том же экране, после
-конца Enter возвращает в меню, а `q` выходит и оставляет вывод в обычном терминале. Снаружи запускается
-только `mnrh agentmeister`, Claude Code нужен настоящий терминал.
+конца Enter возвращает в меню, а `q` выходит и оставляет вывод в обычном терминале.
 В iTerm2 и WezTerm у команд свои иконки, в Terminal.app и остальных терминалах emoji. Строка `icons=emoji`
 или `icons=images` в `~/.config/mnrh/config` (или `MNRH_ICONS`) выбирает явно. iTerm2 3.7 при первом показе
 спросит, разрешить ли картинки, нужно ответить Yes и отметить "Remember my choice". Иконки рисует
@@ -26,13 +21,9 @@
 Команда без аргументов в терминале (`mnrh disk`, `mnrh ram`…) тоже открывает меню — её действий;
 после действия можно вернуться в него же. Без терминала (скрипты, хуки, MCP) или с `MNRH_NO_MENU=1`
 она делает то же, что раньше: показывает состояние (`status`). У каждого действия есть своё имя:
-`mnrh disk status`, `mnrh killdaemons stop`, `mnrh init setup`.
+`mnrh disk status`, `mnrh ram clean --daemons`.
 
 ```
-mnrh init setup       первая настройка: папка с проектами, подключение к Claude Code
-mnrh agentmeister …  Claude Code в проекте, сессии, /restart, прокси, MCP: отдельная программа agentmeister
-mnrh todo, shot      бэклог проекта, снимок окна (тоже agentmeister)
-mnrh deps             устаревшие зависимости Gradle в gradle/libs.versions.toml
 mnrh doctor status    проверка системы, коротким списком с подсказками
 mnrh doctor --full    ещё обновления macOS и целостность Homebrew
 mnrh disk status      что можно почистить на диске
@@ -40,8 +31,6 @@ mnrh disk audit       проверить известные кеши, систе
 mnrh disk clean -n    показать план автоматической очистки без удаления
 mnrh disk clean       отметить, что удалить, и удалить (-y — только безопасное, без вопросов)
 mnrh disk top         куда ушло место на всем диске; mnrh disk top <папка> — что внутри
-mnrh repos status     состояние всех git-проектов в папке проектов
-mnrh repos --fetch    то же со свежими данными со всех remote
 mnrh sim status       запущенные симуляторы, устройства и runtime с размерами
 mnrh sim stop         остановить все симуляторы
 mnrh sim clean -n     показать устройства без runtime, --runtimes добавляет старые среды
@@ -53,6 +42,7 @@ mnrh ram watch        следить, кто растет в памяти с н�
 mnrh ram tune         сколько памяти разрешено демонам Gradle и Kotlin, --apply: простой 30 минут
 mnrh ram audit        нагрузка, процессы разработки, MCP и кандидаты на остановку
 mnrh ram clean        выбрать процессы и увидеть изменение свободной памяти
+mnrh ram clean --daemons  выбрать только демоны Gradle и Kotlin
 mnrh gradle status    версии Gradle по проектам, дистрибутивы, кеши, демоны, build/
 mnrh gradle --check   ещё сверить с последней версией Gradle
 mnrh gradle clean     удалить версии, которые не использует ни один проект (--builds: и build/)
@@ -63,8 +53,6 @@ mnrh scroll on        переворачивать прокрутку мыши, 
 mnrh scroll status    состояние; off выключить, test проверить, что мышь и трекпад различаются
 mnrh nomusic on       Apple Music не открывается сам (наушники, Play), вручную — можно (вместо noTunes)
 mnrh nomusic status   состояние; pause [мин] не трогать Music, resume, log, off; --always, --open Spotify
-mnrh tossling …      общий буфер обмена своих Mac и Android (отдельный проект Tossling)
-mnrh alert <текст>    уведомление на телефон в Tossling; alert run <команда> — итог долгой сборки
 mnrh sleep status     что не даёт Mac уснуть, последние засыпания и пробуждения
 mnrh sleep fix        снять зависшие caffeinate, чья программа уже закрыта
 mnrh ssh status       SSH-ключи: какие есть, загружены ли, кем представляются GitHub
@@ -82,44 +70,21 @@ mnrh login off <имя>  убрать из автозапуска
 mnrh outdated         что пора обновить: macOS, Homebrew, Android Studio и SDK, Gradle в проектах
 mnrh fix              быстрые починки без перезагрузки: меню, а без терминала — список с описаниями:
                       scroll, dock, finder, menubar, wifi, sim, adb, dns, bt, audio
-mnrh killdaemons stop выбрать демоны через ram clean --daemons
-mnrh killdaemons -l   только показать
-mnrh kd stop -f       включить занятые демоны, сохранив защиту активных сборок
 ```
 
-Короткие псевдонимы `mnrh mem` и `mnrh kd` ведут к ram и killdaemons.
-Для совместимости работают `mnrh claude`, `mnrh clip` и `mnrh tossy`.
-В `mnrh help -a` также видны `todo` и `shot`.
+Для `mnrh ram` есть короткое имя `mnrh mem`.
 
 ## Установка
 
 ### Через Homebrew
 
-Одной командой:
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/kopylovis/homebrew-tap/main/install.sh)
-```
-
-Скрипт ставит Homebrew, если его нет, затем `brew install kopylovis/tap/mnrh` и
-`mnrh init`. Запускать можно повторно: сделанное пропускается.
-
-Вручную:
-
 ```bash
 brew install kopylovis/tap/mnrh
-mnrh init setup
+mnrh
 ```
 
-`mnrh init setup` спрашивает, где лежат проекты (по умолчанию `~/Developer`; предлагает найденные
-`~/Projects`, `~/AndroidStudioProjects` и т. п. с числом git-репозиториев), сохраняет это в
-`~/.config/mnrh/config` и предлагает `agentmeister setup`. Без настройки и без `~/Developer`
-`mnrh agentmeister` сам спросит папку при первом запуске. `mnrh init ~/Projects` задаёт папку сразу,
-`MNRH_PROJECTS=<папка>` переопределяет её на время.
-
-Homebrew ставит вместе с mnrh [agentmeister](https://github.com/kopylovis/agentmeister) (Claude Code:
-`mnrh agentmeister`, `/restart`, MCP-сервер, прокси) и строку состояния [promptsill](https://github.com/kopylovis/promptsill).
-Обновление: `brew upgrade mnrh`. Удаление: `brew uninstall mnrh`.
+Для установки на чистый Mac можно использовать [установщик Homebrew и mnrh](https://github.com/kopylovis/homebrew-tap).
+Обновить утилиту можно командой `brew upgrade mnrh`, удалить — `brew uninstall mnrh`.
 
 ### Из исходников, для разработки
 
@@ -145,22 +110,18 @@ make install
 ## Требования
 
 macOS, bash и `/usr/bin/python3` из Xcode Command Line Tools
-(`xcode-select --install`). От Homebrew утилита не зависит. Для `mnrh agentmeister`, `todo` и `shot`
-нужен [agentmeister](https://github.com/kopylovis/agentmeister).
+(`xcode-select --install`). От Homebrew утилита не зависит.
 
-## Claude Code: agentmeister
+## Папка проектов
 
-`mnrh agentmeister`, `mnrh todo` и `mnrh shot` теперь в отдельной программе
-[agentmeister](https://github.com/kopylovis/agentmeister). Формула mnrh ставит ее как зависимость, а эти
-команды передают ей все аргументы: `mnrh agentmeister kcalm -x` то же, что `agentmeister kcalm -x`. Старое имя `mnrh claude` тоже работает. Без mnrh
-agentmeister ставится сам по себе: `brew install kopylovis/tap/agentmeister`. Как он работает, описано в его README.
+По умолчанию `mnrh` ищет проекты в `~/Developer`. Чтобы выбрать другую папку,
+добавьте строку `projects=~/Projects` в `~/.config/mnrh/config`. Если задана переменная
+`XDG_CONFIG_HOME`, файл находится в `$XDG_CONFIG_HOME/mnrh/config`.
+Для одного запуска можно задать `MNRH_PROJECTS=~/Projects mnrh gradle status`.
 
-С mnrh у agentmeister есть еще MCP-инструменты `mac_status` и `free_memory` (они запускают `mnrh ram`
-и другие команды) и вопрос о папке
-проектов при первом запуске (`mnrh init`).
-
-`share/mnrh/restart.zsh` остается в mnrh для старых строк в `~/.zshrc`. `agentmeister setup` переводит
-их на копию в agentmeister.
+Если старый файл настроек ссылается на конфигурацию Agentmeister, при сохранении параметров
+прокрутки `mnrh` заменит ссылку собственным файлом. В нём сохранятся только папка проектов,
+настройка значков и параметры прокрутки. Исходный файл останется без изменений.
 
 ## Что проверяет `mnrh doctor`
 
@@ -168,9 +129,7 @@ agentmeister ставится сам по себе: `brew install kopylovis/tap/
 - **Память** — swap, демоны сборки и сколько они держат, запущенные iOS-симуляторы.
 - **Оболочка** — время запуска zsh, несуществующие каталоги и дубликаты в PATH
   (PATH берётся из чистого login-shell, как при открытии Терминала).
-- **Ссылки** — битые симлинки в `~/.local/bin`, `~/.claude/skills` и Homebrew.
-- **Claude Code** — права на `~/.claude.json` с токенами, MCP-серверы с несуществующей
-  командой, записи на удалённые проекты.
+- **Ссылки** — битые симлинки в `~/.local/bin` и Homebrew.
 - **Автозапуск** — службы launchd, чья программа удалена вместе с приложением.
 - **Безопасность** — файрвол, FileVault, SIP, Time Machine, sudo без пароля, Gatekeeper,
   открытый доступ из сети (SSH, общий экран, удалённое управление, общие файлы — по
@@ -353,39 +312,6 @@ mnrh build-tools update                 выбрать проекты в спи�
 mnrh build-tools clean                  удалить ненужные проектам
 ```
 
-## Устаревшие зависимости: `mnrh deps`
-
-Разбирает `gradle/libs.versions.toml` (версии, библиотеки, плагины), сверяет с Google Maven,
-Maven Central и Gradle Plugin Portal и показывает, что обновилось, насколько (мажорная,
-минорная, патч) и какие библиотеки на этой версии. Еще версию Gradle wrapper и что
-обновлять вместе: Kotlin и KSP, AGP и Gradle, Compose Multiplatform и Kotlin. Варианты
-вроде `-jre`/`-android` сравниваются только между собой, alpha/beta/rc только с `--pre`.
-Для общей ссылки `version.ref` учитываются только версии, доступные всем связанным модулям.
-Сбой сети и отсутствие модуля в репозиториях отображаются отдельно.
-Ответы репозиториев кешируются на 6 часов в `~/.cache/mnrh/maven`. Ничего не меняет.
-
-```
-mnrh deps                               текущий проект, а если в нем нет каталога, все
-mnrh deps <проект>                      один проект (имя папки или путь)
-mnrh deps --pre                         вместе с alpha, beta, rc
-```
-
-Claude зовет ее через скилл `gradle-deps` в `~/.claude/skills`.
-
-## Что показывает `mnrh repos`
-
-По каждому репозиторию в папке проектов: текущая ветка, сколько коммитов не отправлено
-и насколько ветка отстаёт, изменённые и неотслеживаемые файлы, stash, и отдельной
-строкой — другие ветки, у которых есть коммиты только локально. Они учитываются в сводке.
-Дополнительные рабочие копии помечены `[worktree]`. Сбой `--fetch` виден в отчёте и даёт ненулевой код.
-
-✗ — есть коммиты, которых нет ни на одном remote: пропадут вместе с диском.
-! — есть что отправить или закоммитить. ✓ — всё отправлено, дерево чистое.
-
-Если у ветки не настроен upstream, но одноимённая ветка есть на remote, сравнение
-идёт с ней, а в выводе подсказка `git branch -u`. Без `--fetch` данные на момент
-последнего fetch — команда работает офлайн.
-
 ## Почему `mnrh ram`, а не Stats или Activity Monitor
 
 Stats показывает сжатую память одной полосой Compressed, без разбивки по процессам.
@@ -428,9 +354,6 @@ swap и давление памяти. В таблице видны процес
 Перед подтверждением видны число процессов и общий объём с разбивкой по сжатию.
 Повторяющиеся PID учитываются один раз. Esc возвращает к списку с теми же отметками.
 Без терминала для остановки нужен `-y`.
-
-`mnrh kd` и `mnrh killdaemons` вне меню без аргументов показывают список. Для явной остановки
-используй `mnrh kd stop`. Команда использует те же проверки, что и `mnrh ram clean --daemons`.
 
 **По умолчанию** отмечены только простаивающие демоны Gradle и Kotlin. Нагрузка проверяется
 дважды с учётом прироста процессорного времени. Возраст меньше минуты, нагрузка выше 5%
@@ -514,18 +437,12 @@ HID-событие с id устройства, а по id в IORegistry видн
 
 ## Что показывает `mnrh sleep`
 
-Разбирает `pmset -g assertions` по-человечески: кто держит Mac, насколько сильно
-(только от простоя или даже с закрытой крышкой от сети — `caffeinate -s`, его ставит
-`agentmeister -k`) и зачем. caffeinate сопоставляется со своей программой: сессия Claude,
-временная блокировка самого Claude Code (`-t 300`) или зависший — его программа уже
-закрыта или он остался без родителя и срока. Звук, который держит Mac, показывается
+Команда читает `pmset -g assertions` и показывает, что мешает Mac уснуть.
+Для `caffeinate` она проверяет, какое приложение запросило блокировку и работает ли оно до сих пор.
+Звук, который держит Mac, показывается
 с процессом-источником, в том числе из симулятора. Ниже — последние засыпания и
 пробуждения с причиной из `pmset -g log`. `mnrh sleep fix` снимает только зависшие
 caffeinate после повторной проверки процесса.
-
-`mnrh sleep lid` передаёт управление Agentmeister. Для проверки используй `mnrh sleep lid status`.
-Команда `mnrh sleep lid setup` настраивает правило, `remove` удаляет его. Для совместимости
-`mnrh sleep lid off` вызывает `agentmeister lid release` и отпускает крышку до следующей сессии.
 
 ## Как работает `mnrh ssh github`
 
@@ -615,27 +532,6 @@ Apple, консольные инструменты без `.app` (SwiftPM, Fireb
 `mnrh имя`. Группа, описание и действия для меню и `mnrh help` — строка в `share/mnrh/commands.tsv`.
 Если действий два и больше, у каждого должно быть имя (`status`, `clean`…): `mnrh имя` без аргументов
 в терминале открывает меню этих действий, и пустое действие в главном меню открыло бы его ещё раз.
-
-## Tossling
-
-Общий буфер обмена своих Mac и Android-телефона через свой сервер — отдельный проект
-[Tossling](https://github.com/tossling/tossling-desktop) (бывший Tossy), команда `tossling`.
-`mnrh tossling …` передаёт команды ей, прежние имена `mnrh tossy …` и `mnrh clip …` тоже работают. `mnrh alert` и уведомления
-Claude Code берут сервер и токен из `tossling config --json`.
-
-## Как работает `mnrh alert`
-
-Уведомления на телефон через тот же сервер, что у Tossling (сервер и токен — из `tossling config --json`).
-На телефоне они видны в Tossling → Уведомления, если добавить канал.
-
-- `mnrh alert "текст"` — в канал `mac`; `-t <заголовок>`, `-p <1–5>` (приоритет), `--to <канал>`,
-  `--click <ссылка>`. Текст можно подать пайпом: `echo готово | mnrh alert`.
-- `mnrh alert run <команда…>` запускает команду, показывает её вывод как обычно и в конце присылает
-  «Готово» или «Ошибка» с папкой, временем, кодом выхода и последними строками вывода. Код выхода
-  команды сохраняется, так что её можно ставить в цепочки: `mnrh alert run ./gradlew assembleRelease && …`.
-- `mnrh alert run --private <команда…>` отправляет только результат и длительность.
-  Аргументы, рабочий каталог и вывод команды остаются на Mac.
-- `mnrh alert test` — пробное, `mnrh alert status` — куда уходят уведомления.
 
 ## Как работает `mnrh nomusic`
 

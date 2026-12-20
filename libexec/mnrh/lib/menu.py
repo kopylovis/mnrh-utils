@@ -52,12 +52,7 @@ def split_keys(data):
 
 
 def tr(ru, en):
-    """Строка на языке интерфейса agentmeister; без mnrhlib рядом по-русски."""
-    try:
-        from mnrhlib import tr as translate
-        return translate(ru, en)
-    except Exception:
-        return ru
+    return ru
 
 
 def write_all(fd, text):
@@ -293,32 +288,16 @@ IN_FRAME = os.environ.get("MNRH_IN_FRAME") == "1"
 REDRAW = "\x1b]7777;mnrh-redraw\x07"
 FRAME, FRAME_DIM, ACCENT, ROW_BG = "38;5;110", "38;5;240", "38;5;110", "48;5;238"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
-# имя над рамками и папка share/<имя>/icons: этот же файл лежит в mnrh, имя берется по bin/ проекта
-BRAND = "mnrh" if os.path.exists(os.path.join(ROOT, "bin", "mnrh")) else "agentmeister"
-
-
+BRAND = "mnrh"
 _ICONS = None
-
-
-def config_value(key):
-    """Строка key=значение из ~/.config/mnrh/config, общего для agentmeister и mnrh."""
-    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mnrh", "config")
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                if k.strip() == key:
-                    return v.strip().lower()
-    except OSError:
-        pass
-    return ""
 
 
 def images_ok():
     """Умеет ли терминал картинки в строке по протоколу iTerm2: iTerm2 и WezTerm, в том числе по ssh (LC_TERMINAL).
     В tmux и screen картинкам нужен проброс, там остаются emoji. Явно задают MNRH_ICONS=emoji или images
     и строка icons=emoji или icons=images в ~/.config/mnrh/config."""
-    want = os.environ.get("MNRH_ICONS", "").lower() or config_value("icons")
+    from mnrhlib import read_config
+    want = (os.environ.get("MNRH_ICONS") or read_config().get("icons", "")).lower()
     if want in ("emoji", "images"):
         return want == "images"
     if os.environ.get("TMUX") or os.environ.get("TERM", "").startswith(("screen", "tmux")):

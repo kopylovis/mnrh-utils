@@ -34,63 +34,40 @@ usage() {
 launch() {
   local name="$1"; shift
   local f
-  for f in "$COMMANDS/$name".*; do
-    [ -f "$f" ] || continue
-    case "$f" in
-      *.py) exec /usr/bin/python3 "$f" "$@" ;;
-      *.sh) exec /bin/bash "$f" "$@" ;;
-      *)    exec "$f" "$@" ;;
-    esac
-  done
+  if [[ "$name" =~ ^[a-z][a-z0-9-]*$ ]]; then
+    for f in "$COMMANDS/$name".*; do
+      [ -f "$f" ] || continue
+      case "$f" in
+        *.py) exec /usr/bin/python3 "$f" "$@" ;;
+        *.sh) exec /bin/bash "$f" "$@" ;;
+        *)    exec "$f" "$@" ;;
+      esac
+    done
+  fi
   echo "mnrh: неизвестная команда «${name}»" >&2
   echo >&2
   usage >&2
   exit 2
 }
 
-submenu() {
-  local name="$1" at=0 picked rc choice
-  while true; do
-    picked=$(/usr/bin/python3 "$ROOT/libexec/mnrh/lib/launcher.py" actions "$REGISTRY" "$name" "$at")
-    rc=$?
-    [ "$rc" -eq 3 ] && return
-    [ "$rc" -eq 0 ] && [ -n "$picked" ] || exit 0
-    trap 'true' INT
-    at=${picked%%$'\t'*}
-    choice=${picked#*$'\t'}
-    printf '\033[2m$ mnrh %s %s\033[0m\n' "$name" "$choice"
-    ( eval "set -- $choice"; launch "$name" "$@" )
-    /usr/bin/python3 "$ROOT/libexec/mnrh/lib/launcher.py" after "$?" || exit 0
-  done
-}
-
 run() {
   if [ $# -eq 1 ] && [ -t 0 ] && [ -t 1 ] && [ -z "${MNRH_NO_MENU:-}" ]; then
-    submenu "$1"
+    /usr/bin/python3 "$COMMANDS/lib/launcher.py" actions "$REGISTRY" "$1"
+    case $? in
+      3) ;; # Нет подменю, запускаем команду напрямую.
+      *) exit $? ;;
+    esac
   fi
   launch "$@"
 }
 
 if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ -z "${MNRH_NO_MENU:-}" ]; then
-  at=0
-  trap 'true' INT
-  while true; do
-    picked=$(/usr/bin/python3 "$ROOT/libexec/mnrh/lib/launcher.py" menu "$REGISTRY" "$(available | tr '\n' ' ')" "$(cat "$ROOT/VERSION" 2>/dev/null)" "$at") || exit 0
-    [ -n "$picked" ] || exit 0
-    at=${picked%%$'\t'*}
-    choice=${picked#*$'\t'}
-    printf '\033[2m$ mnrh %s\033[0m\n' "$choice"
-    ( eval "set -- $choice"; "$0" "$@" )
-    /usr/bin/python3 "$ROOT/libexec/mnrh/lib/launcher.py" after "$?" || exit 0
-  done
+  exec /usr/bin/python3 "$COMMANDS/lib/launcher.py" menu "$REGISTRY" "$(available | tr '\n' ' ')"
 fi
 
 case "${1:-help}" in
   help|-h|--help) [ "${2:-}" = "-a" ] && usage all || usage ;;
   --version|-v)   cat "$ROOT/VERSION" ;;
   mem)            shift; run ram "$@" ;;
-  claude)         shift; run agentmeister "$@" ;;
-  kd)             shift; run killdaemons "$@" ;;
-  clip|tossy)     shift; run tossling "$@" ;;
   *)              cmd="$1"; shift; run "$cmd" "$@" ;;
 esac

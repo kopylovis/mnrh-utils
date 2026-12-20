@@ -45,6 +45,16 @@ class RamTests(unittest.TestCase):
             worker = row(80002, JAVA, main)
             self.assertEqual(ram.find_targets([daemon, worker]), [])
 
+    def test_daemon_filter(self):
+        rows = [row(80001, JAVA, GRADLE), row(80002, JAVA, "KotlinCompileDaemon"),
+                row(80003, JAVA, GRADLE, cpu=32), row(80004, "/opt/node", "mcp-server.js")]
+        with patch.object(ram, "args", ["clean", "--daemons", "-y"]), \
+                patch.object(ram, "collect", return_value=rows), \
+                patch.object(ram, "stop", return_value=0) as stop, redirect_stdout(io.StringIO()):
+            self.assertEqual(ram.clean(), 0)
+            stop.assert_called_once()
+            self.assertCountEqual([t["key"] for t in stop.call_args.args[0]], ["gradle", "kotlin"])
+
     def test_busy_or_untrusted(self):
         for main, kind in [(GRADLE, "gradle"), ("KotlinCompileDaemon", "kotlin")]:
             for changes in (dict(cpu=32), dict(age=5)):

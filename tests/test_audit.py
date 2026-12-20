@@ -15,10 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "libexec/mnrh"
 sys.path.insert(0, str(CLI))
 import disk
-import deps
 import launcher
 import mnrhlib
-import ntfy_alert
 import ram
 from swiftagent import SwiftAgent
 
@@ -32,7 +30,7 @@ class Audit(unittest.TestCase):
         self.bin = self.home / "bin"
         self.bin.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), MNRH_PROJECTS=str(self.dev),
-                        MNRH_AGENTMEISTER="/nonexistent", XDG_CONFIG_HOME=str(self.home / ".config"),
+                        XDG_CONFIG_HOME=str(self.home / ".config"),
                         ANDROID_HOME=str(self.home / "sdk"), ANDROID_SDK_ROOT=str(self.home / "sdk"),
                         PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", MNRH_NO_MENU="1",
                         PYTHONDONTWRITEBYTECODE="1")
@@ -159,13 +157,6 @@ esac""")
         self.cli("gradle", "oops", success=False)
         self.cli("sim", "oops", success=False)
 
-    def test_version_intersection(self):
-        targets = [("a", "org.example", "a", False), ("b", "org.example", "b", False)]
-        with patch.object(deps, "versions_of", side_effect=[(["1.0", "2.0"], ""), (["1.0"], "")]):
-            self.assertNotIn("stable", deps.check_one("shared", "1.0", targets))
-        with patch.object(deps, "versions_of", return_value=([], "unavailable")):
-            self.assertIn("error", deps.check_one("shared", "1.0", targets))
-
     def test_codex_manual_only(self):
         target = dict(id="session:1", key="session", manual=True)
         with patch.object(ram, "args", ["clean", "--sessions", "-y"]), patch.object(ram, "collect", return_value=[1]), \
@@ -173,20 +164,6 @@ esac""")
                 redirect_stdout(io.StringIO()):
             ram.clean()
             stop.assert_not_called()
-
-    def test_text_and_command(self):
-        self.assertEqual(launcher.prompt("<текст>", io.StringIO(), io.StringIO("It's done")), ["It's done"])
-        self.assertEqual(launcher.prompt("run <команда>", io.StringIO(), io.StringIO('echo "a b"')), ["run", "echo", "a b"])
-        self.assertIsNone(launcher.prompt("run <команда>", io.StringIO(), io.StringIO("echo 'broken")))
-
-    def test_alert_private(self):
-        with patch.object(sys, "argv", ["alert", "run", "--private", "/bin/echo", "test-detail"]), \
-                patch.object(ntfy_alert, "publish") as publish, redirect_stdout(io.StringIO()), \
-                self.assertRaises(SystemExit) as result:
-            runpy.run_path(str(CLI / "alert.py"))
-        self.assertEqual(result.exception.code, 0)
-        publish.assert_called_once()
-        self.assertNotIn("test-detail", str(publish.call_args))
 
     def test_login_path_ignores_shell_integration(self):
         (self.home / ".zshrc").write_text(
@@ -207,11 +184,6 @@ esac""")
         self.cli("path", "clean", "-y")
         self.assertEqual(file.read_text(), "")
         self.assertEqual(next((self.home / ".config/mnrh/backup").glob("*/.zshrc")).read_text(), line)
-
-    def test_lid_routes(self):
-        self.env["MNRH_AGENTMEISTER"] = "/bin/echo"
-        self.assertEqual(self.cli("sleep", "lid", "off").strip(), "lid release")
-        self.assertEqual(self.cli("sleep", "lid", "setup").strip(), "lid setup")
 
     def test_port_signals(self):
         for force, replaced, expected in [(False, False, [signal.SIGTERM]),
@@ -261,32 +233,51 @@ esac""")
             with self.assertRaises(OSError):
                 mnrhlib.apple_updates()
 
-    def test_development_menu_and_direct_commands(self):
-        names = {"agentmeister", "repos", "deps", "alert", "init"}
+    def test_commands(self):
+        names = {p.stem for p in CLI.iterdir() if p.is_file()}
         registry = ROOT / "share/mnrh/commands.tsv"
-        available = " ".join(sorted(names | {"ssh"}))
-        menu = launcher.load(registry, available)
-        self.assertEqual([(group, cmd) for group, cmd, *_ in menu], [("Разработка", "ssh")])
-        short = self.cli("help")
-        full = self.cli("help", "-a")
-        for name in names:
-            self.assertNotIn(name, short.split())
-            self.assertIn(f"mnrh {name} ", full)
-            with patch.object(launcher, "pick_action", return_value=None) as pick:
-                self.assertEqual(launcher.actions(registry, name), 1)
-                pick.assert_called_once()
-        for name in ("todo", "shot"):
-            self.assertEqual(launcher.actions(registry, name), 3)
-
-    def test_ports_listed(self):
+        menu = launcher.load(registry, " ".join(names))
+        self.assertEqual([cmd for group, cmd, *_ in menu if group == "Разработка"], ["ssh"])
+        self.assertEqual(names, {cmd for _, cmd, *_ in menu})
+        self.assertEqual(names, set(launcher.ICONS))
         self.assertIn("ports", self.cli("help"))
-        for name in ("todo", "shot", "ports"):
-            self.assertIn(f"mnrh {name}", self.cli("help", "-a"))
+        full = self.cli("help", "-a")
+        for name in ("agentmeister", "repos", "deps", "alert", "init", "claude", "todo", "shot",
+                     "killdaemons", "kd", "tossling", "clip", "tossy"):
+            self.assertNotIn(f"mnrh {name} ", full)
+            self.assertIn("неизвестная команда", self.cli(name, "--help", success=False))
 
-    def test_kd_without_args_lists(self):
-        self.stub("ps", "exit 1")
-        self.stub("top", "exit 1")
-        self.cli("kd", success=False)
+    def test_sleep_is_standalone(self):
+        flag = self.home / "called"
+        self.stub("agentmeister", 'touch "$HOME/called"')
+        self.stub("pmset", "exit 0")
+        self.cli("sleep", "status")
+        self.cli("sleep", "lid", "off", success=False)
+        self.assertFalse(flag.exists())
+
+    def test_prompt_value_is_one_argument(self):
+        with patch("launcher.Screen") as screen:
+            screen.return_value.ask.return_value = "It's mine"
+            self.assertEqual(launcher.ask("off <имя>", launcher.Screen()), ["off", "It's mine"])
+
+    def test_separate_settings(self):
+        config = self.home / ".config/mnrh/config"
+        old = self.home / ".config/agentmeister/config"
+        config.parent.mkdir(parents=True)
+        old.parent.mkdir()
+        original = "projects=~/Code\nicons=emoji\nscroll_mouse=v\nscroll_trackpad=\nprivate=example\n"
+        old.write_text(original)
+        config.symlink_to(old)
+        with patch.object(mnrhlib, "CONFIG", str(config)):
+            self.assertNotIn("private", mnrhlib.read_config())
+            self.assertTrue(config.is_symlink())
+            mnrhlib.write_config(scroll_step="4")
+            self.assertFalse(config.is_symlink())
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(old.read_text(), original)
+            old.unlink()
+            self.assertEqual(mnrhlib.read_config(), dict(projects="~/Code", icons="emoji",
+                             scroll_mouse="v", scroll_trackpad="", scroll_step="4"))
 
     def test_login_failure(self):
         self.stub("osascript", 'case "$*" in *delete*) exit 1;; *) echo "Example, /Applications/Example.app";; esac')
@@ -305,23 +296,6 @@ esac""")
                 self.assertRaises(KeyboardInterrupt):
             runpy.run_path(str(CLI / "fix.py"))
         self.assertEqual(calls, ["en0", "off", "on", "en0"])
-
-    def test_repos_unpublished_branch_and_fetch_failure(self):
-        self.project("demo")
-        self.stub("git", """shift 2
-case "$1" in
-  fetch) exit 1;;
-  branch) echo main;;
-  rev-parse) echo origin/main;;
-  remote) echo origin;;
-  for-each-ref) echo "unpublished tip";;
-  rev-list) if test "$3" = tip; then echo 2; else echo 0; fi;;
-esac""")
-        out = self.cli("repos", "status")
-        self.assertIn("unpublished (2)", out)
-        self.assertIn("требуют внимания: 1", out)
-        self.assertNotIn("всё отправлено", out)
-        self.cli("repos", "--fetch", success=False)
 
     def test_incomplete_avd_config(self):
         avd = self.home / ".android/avd/test.avd"
