@@ -7,6 +7,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import disktools as dt
 from mnrhlib import BAD, HOME, OK, WARN, git_versions, human, has_flag, macos_path_entry, paint, ps_allowed, run, \
     login_path, settings_path, tilde, version_key
 
@@ -36,9 +37,11 @@ def item(level, text, hint=None):
 
 def check_disk():
     section("Диск")
-    total, used, free = shutil.disk_usage("/System/Volumes/Data")
+    total, free, available = dt.measure()
     pct = free / total * 100
-    text = f"свободно {human(free)} из {human(total)} ({pct:.0f}%)"
+    text = f"свободно {dt.gb(free)} из {dt.gb(total)} ({pct:.0f}%)"
+    if available is not None:
+        text += f" · доступно по оценке macOS {dt.gb(available)}"
     if free < 10 * 1073741824 or pct < 5:
         item("bad", text, "mnrh disk")
     elif free < 30 * 1073741824 or pct < 15:

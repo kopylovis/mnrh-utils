@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import disktools as dt
+import snapshots
 from mnrhlib import (checked, clean_options, confirm, DEV, HOME, RECENT_DAYS, android_sdk, du_bytes, gradle_versions_in_use, has_flag,
                      konan_prebuilts, konan_unused, kotlin_versions_in_use, last_change, orphan_paths, paint, projects,
                      run, tilde, version_key)
@@ -24,10 +25,11 @@ if __name__ == "__main__" and has_flag(args, "-h", "--help"):
     print("mnrh disk clean        отметить в списке, что удалить (безопасное уже отмечено), и удалить")
     print("mnrh disk clean -n     показать план автоматической очистки без удаления")
     print("mnrh disk clean -y     без вопросов удалить безопасное, что в меню отмечено заранее, для скриптов")
+    print("mnrh disk snapshots    локальные снимки Time Machine, в терминале можно выбрать один для удаления")
     print("mnrh disk top          куда ушло место на всем диске, по папкам")
     print("mnrh disk top <папка>  что внутри папки, по убыванию; -n 30 показать больше строк (по умолчанию 15)")
     print()
-    print("Перед очисткой виден общий объём, после — сколько места было и стало свободно из полной ёмкости.")
+    print("До и после очистки видны свободное место и оценка macOS с учётом освобождаемого места.")
     print("Кеши Unity, сборки SwiftPM и Xcode в проектах, CoreDevice и папки Claude выбираются вручную.")
     print("Крупные пункты разбиты на части: build/ по проектам, DerivedData, версии Gradle и Kotlin/Native.")
     print("build/ и DerivedData заранее отмечены только у проектов, где давно ничего не менялось.")
@@ -40,7 +42,7 @@ assume_yes = has_flag(args, "-y", "--yes")
 
 L = os.path.join(HOME, "Library")
 SAFE, REVIEW = "safe", "review"
-VOLUME = "/System/Volumes/Data"
+VOLUME = dt.VOLUME
 
 
 def human(size):
@@ -787,8 +789,10 @@ def disk_top():
         print(paint(f"  {human(sum(found.values())):>9}  всего", "1"))
         print(paint("Глубже: mnrh disk top <папка>. Что из этого можно почистить: mnrh disk", "2"))
         return
-    total, used, free = shutil.disk_usage(VOLUME)
-    print(f"Занято {human(used)} из {human(total)}, свободно {human(free)}")
+    space = dt.measure()
+    used = space.total - space.free
+    print(f"Занято {human(used)}")
+    print(dt.space_status(space))
     print(paint("Считаю размеры, это займет около минуты…", "2") + "\n")
     lib = os.path.join(HOME, "Library")
     # Папки с разбивкой считаем по детям за один проход: итог папки = сумма детей.
@@ -999,14 +1003,19 @@ def plan(chosen):
             print(f"Оценка без повторного учёта клонов APFS  {dt.gb(size)}")
         except OSError:
             print("Не удалось проверить все клоны APFS, показана сумма размеров.")
-        print(paint("Из-за снимков и общих блоков фактически может освободиться меньше.", "2"))
+        print("Это размер файлов. Общие блоки APFS могут остаться занятыми.")
+    if raw:
+        note = snapshots.warning(snapshots.local_snapshots())
+        if note:
+            print(paint(note, "33"))
     return pending
 
 
 def run_cleanup(chosen, skipped=0):
     opened = dt.open_paths() if any(it.guard for it in chosen) else None
     sys.stdout.flush()
-    before = shutil.disk_usage(VOLUME)
+    removed = []
+    before = dt.measure()
     done = failed = trashed = 0
     for it in chosen:
         name = label_of(it)
@@ -1023,11 +1032,24 @@ def run_cleanup(chosen, skipped=0):
             continue
         if it.group in TO_TRASH:
             trashed += it.size
+        else:
+            removed.extend(it.paths)
         done += 1
         print(f"  {paint('✓', '32')} {name}", flush=True)
-    after = shutil.disk_usage(VOLUME)
+    after = dt.measure()
     print(f"\nВыполнено {done} · пропущено {skipped} · ошибок {failed}")
     print(paint(dt.space_report(before, after), "1"))
+    print("Оценка macOS уже включает свободное место. На оба показателя влияют другие процессы.")
+    if done:
+        local = snapshots.local_snapshots()
+        match = snapshots.matching_snapshot(local, removed)
+        if match:
+            print(paint(f"В снимке Time Machine от {match.date} найдены пути удалённых файлов или папок.", "33"))
+            print("Их блоки могут остаться занятыми. Размер удерживаемых данных неизвестен.")
+        elif local is None or local:
+            print(paint(snapshots.warning(local), "33"))
+        if local:
+            print("macOS освобождает это место по мере необходимости. Просмотр · mnrh disk snapshots")
     if trashed:
         print(f"В Корзине ещё {dt.gb(trashed)}. Место освободится после её очистки.")
     return 1 if failed or skipped else 0
@@ -1076,6 +1098,10 @@ def choose(previous=None):
 
 def main():
     dry = clean_options(args[1:]) if apply else False
+    if args[:1] == ["snapshots"]:
+        if len(args) != 1:
+            sys.exit("mnrh disk snapshots не принимает параметры. Удаление доступно только в меню.")
+        sys.exit(snapshots.manage())
     if args[:1] == ["top"]:
         disk_top()
         sys.exit(0)
@@ -1087,11 +1113,13 @@ def main():
     if sys.stdout.isatty():
         print(paint("Проверяю сборки, кеши и занятые файлы…", "2"), flush=True)
     scan_disk()
-    total, _, free_before = shutil.disk_usage(VOLUME)
-    snapshots = [l for l in run(["tmutil", "listlocalsnapshots", "/"], timeout=20).splitlines() if "TimeMachine" in l]
-    print(f"Свободно {dt.gb(free_before)} из {dt.gb(total)}")
-    if snapshots:
-        print(paint(f"Локальных снимков Time Machine {len(snapshots)}. Их место macOS освобождает по мере необходимости.", "2"))
+    print(dt.space_status(dt.measure()))
+    if not apply and not audit:
+        local = snapshots.local_snapshots()
+        if local is None or local:
+            print(snapshots.warning(local))
+        if local:
+            print("Просмотр · mnrh disk snapshots")
     print()
     if not apply:
         show("Безопасно, пересоздается само:", safe)

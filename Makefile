@@ -18,6 +18,7 @@ test:
 .PHONY: test-local
 test-local:
 	@/usr/bin/python3 -B tests/test_disk.py
+	@/usr/bin/python3 -B tests/test_snapshots.py
 	@/usr/bin/python3 -B tests/test_ram.py
 	@/usr/bin/python3 -B tests/test_audit.py
 	@bash -n bin/mnrh
@@ -45,7 +46,9 @@ test-local:
 	@MNRH_PROJECTS=/var/empty ./bin/mnrh build-tools clean -y | grep -q 'не трогаю'
 	@./bin/mnrh ram -h >/dev/null
 	@./bin/mnrh ram clean -h | grep -q -- "--daemons"
-	@./bin/mnrh ram audit >/dev/null
+	@report=$$(./bin/mnrh ram audit); rc=$$?; \
+		test $$rc -eq 0 || { test $$rc -eq 1 && ! /bin/ps -p $$$$ >/dev/null 2>&1 && \
+		printf '%s\n' "$$report" | grep -Fq 'запуск ps и top запрещен'; }
 	@! ./bin/mnrh ram clean --unknown >/dev/null 2>&1
 	@./bin/mnrh fix -h >/dev/null
 	@./bin/mnrh sleep -h >/dev/null
@@ -80,7 +83,8 @@ test-local:
 	@./bin/mnrh fix scroll -h >/dev/null
 	@! ./bin/mnrh fix nothing >/dev/null
 	@./bin/mnrh doctor -h >/dev/null
-	@./bin/mnrh disk -h >/dev/null
+	@./bin/mnrh disk -h | grep -q "disk snapshots"
+	@! ./bin/mnrh disk snapshots -y </dev/null >/dev/null 2>&1
 	@./bin/mnrh sim -h >/dev/null
 	@./bin/mnrh gradle -h >/dev/null
 	@./bin/mnrh gradle update </dev/null >/dev/null 2>&1; rc=$$?; test $$rc -eq 2 -o $$rc -eq 1 -o $$rc -eq 0
