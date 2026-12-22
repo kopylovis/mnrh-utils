@@ -58,7 +58,8 @@ SHOW_PARTS = 5
 
 
 class Item:
-    def __init__(self, level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None, guard=None):
+    def __init__(self, level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None, guard=None,
+                 verify=None):
         self.level = level
         self.label = label
         self.paths = [p for p in paths if os.path.lexists(p)]
@@ -68,6 +69,8 @@ class Item:
         self.app = app
         self.group = group
         self.guard = guard
+        # Проверка пути после action, если команда оставляет саму папку. По умолчанию путь должен исчезнуть.
+        self.verify = verify or dt.check_absent
         self.marked = level == SAFE if marked is None else marked
 
 
@@ -76,8 +79,9 @@ covered = set()
 group_hints = {}
 
 
-def add(level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None, guard=None):
-    it = Item(level, label, paths, hint, action, size, app, group, marked, guard)
+def add(level, label, paths=(), hint=None, action=None, size=None, app=None, group=None, marked=None, guard=None,
+        verify=None):
+    it = Item(level, label, paths, hint, action, size, app, group, marked, guard, verify)
     covered.update(os.path.realpath(p) for p in it.paths)
     if it.paths or it.size or (it.action and it.size == 0):
         items.append(it)
@@ -598,7 +602,7 @@ def scan_dev_caches():
     if go:
         gocache, modcache = (run([go, "env", "GOCACHE", "GOMODCACHE"], timeout=20).splitlines() + ["", ""])[:2]
         if gocache:
-            add(SAFE, "Go: кеш сборки", [gocache],
+            add(SAFE, "Go: кеш сборки", [gocache], verify=dt.check_go_cache,
                 action=lambda: subprocess.run([go, "clean", "-cache"], capture_output=True).returncode == 0)
         if modcache:
             add(REVIEW, "Go: скачанные модули", [modcache], hint="скачаются заново при сборке, нужен интернет",
@@ -975,7 +979,7 @@ def remove(it):
         if it.action() is False:
             raise OSError("команда завершилась с ошибкой")
         for path in it.paths:
-            dt.check_absent(path)
+            it.verify(path)
     else:
         for path in it.paths:
             dt.remove_checked(path, (HOME, USER_CACHE, USER_TEMP, "/private/tmp"))
