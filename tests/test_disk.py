@@ -192,6 +192,24 @@ class DiskTest(unittest.TestCase):
         self.assertIn("пропущено 1 · ошибок 2", out.getvalue())
         self.assertNotIn("✓", out.getvalue())
 
+    def test_go_cache_keeps_top_folder(self):
+        cache = self.root / "go-build"
+        for name in ("README", "trim.txt", "log.txt", "0a/obj-d", "ff/obj-d"):
+            self.write(cache / name)
+        go = self.write("bin/go", f'#!/bin/sh\n[ "$1 $2" = "clean -cache" ] && rm -rf "{cache}"/??\n'.encode())
+        go.chmod(0o755)
+        with patch.object(disk.shutil, "which", side_effect=lambda name: str(go) if name == "go" else None), \
+                patch.object(disk, "run", return_value=f"{cache}\n"), patch.object(disk, "find_traces", return_value=[]):
+            disk.scan_dev_caches()
+        item = next(it for it in disk.items if it.label == "Go: кеш сборки")
+        disk.remove(item)
+        self.assertTrue((cache / "README").exists())
+        self.write(cache / "1b/obj-d")
+        with self.assertRaises(OSError):
+            dt.check_go_cache(str(cache))
+        with self.assertRaises(OSError):
+            dt.check_absent(str(cache))
+
 
 if __name__ == "__main__":
     unittest.main()

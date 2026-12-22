@@ -93,6 +93,13 @@ def check_absent(path):
     raise OSError(f"путь остался на диске: {path}")
 
 
+def check_go_cache(path):
+    """go clean -cache оставляет саму папку, README и trim.txt, удаляет только подпапки 00…ff с данными."""
+    left = glob.glob(os.path.join(glob.escape(path), "[0-9a-f][0-9a-f]"))
+    if left:
+        raise OSError(f"в кеше Go остались данные: {left[0]}")
+
+
 def remove_checked(path, roots):
     path = os.path.abspath(path)
     if not any(direct_path(path, root) for root in roots):
