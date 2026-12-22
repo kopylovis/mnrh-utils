@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import disktools as dt
+import exclusions
 import snapshots
 from mnrhlib import (checked, clean_options, confirm, DEV, HOME, RECENT_DAYS, android_sdk, du_bytes, gradle_versions_in_use, has_flag,
                      konan_prebuilts, konan_unused, kotlin_versions_in_use, last_change, orphan_paths, paint, projects,
@@ -893,7 +894,8 @@ def measure_items(scoped=False):
         for it, futs in pending.items():
             it.size = sum(f.result() for f in futs)
 
-    items = [it for it in items if scoped or it.size >= MIN_SHOW or (it.action and not it.paths)]
+    items = [it for it in items if (scoped and (it.size or it.action)) or it.size >= MIN_SHOW
+             or (it.action and not it.paths)]
     safe = sorted((i for i in items if i.level == SAFE), key=lambda i: -i.size)
     review = sorted((i for i in items if i.level == REVIEW), key=lambda i: -i.size)
     running = {app: app_running(app) for app in {it.app for it in items if it.app}}
@@ -1025,7 +1027,8 @@ def remove(it):
             it.verify(path)
     else:
         for path in it.paths:
-            dt.remove_checked(path, (HOME, USER_CACHE, USER_TEMP, "/private/tmp"))
+            # Метка Time Machine лежит на самой папке, новая папка на ее месте снова попала бы в копию.
+            dt.remove_checked(path, (HOME, USER_CACHE, USER_TEMP, "/private/tmp"), keep_folder=exclusions.marked(path))
 
 
 def plan(chosen):

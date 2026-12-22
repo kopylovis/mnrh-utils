@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libexec/mnrh"))
 import disk
 import disktools as dt
+import exclusions
 import mnrhlib
 import snapshots
 
@@ -97,6 +98,23 @@ class DiskTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dt.remove_checked(str(path), [str(self.dev)])
         self.assertTrue(data.exists())
+
+    def test_marked_folder_stays_empty_with_its_mark(self):
+        outside = self.write("important/data")
+        for name in ("marked", "plain"):
+            self.write(f"Developer/{name}/lib/a")
+            self.write(f"Developer/{name}/.hidden")
+            (self.dev / name / "link").symlink_to(outside.parent)
+        marked, plain = self.dev / "marked", self.dev / "plain"
+        exclusions.mark(str(marked))
+        disk.remove(disk.Item(disk.SAFE, "build", [str(marked), str(plain)]))
+        self.assertEqual(list(marked.iterdir()), [])
+        self.assertTrue(exclusions.marked(str(marked)))
+        self.assertFalse(plain.exists())
+        self.assertTrue(outside.exists())
+        disk.items = [disk.Item(disk.SAFE, "build", [str(marked)])]
+        disk.measure_items(scoped=True)
+        self.assertEqual(disk.items, [])
 
     def test_clone_estimate(self):
         first = self.write("one", os.urandom(16384))

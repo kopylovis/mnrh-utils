@@ -127,7 +127,8 @@ def check_go_cache(path):
         raise OSError(f"в кеше Go остались данные: {left[0]}")
 
 
-def remove_checked(path, roots):
+def remove_checked(path, roots, keep_folder=False):
+    """keep_folder: удалить все внутри, а саму папку оставить вместе с ее атрибутами."""
     path = os.path.abspath(path)
     if not any(direct_path(path, root) for root in roots):
         raise ValueError(f"путь вне разрешённых папок или через ссылку: {path}")
@@ -136,6 +137,17 @@ def remove_checked(path, roots):
     except FileNotFoundError:
         return
     if stat.S_ISDIR(mode):
+        if keep_folder:
+            for name in os.listdir(path):
+                child = os.path.join(path, name)
+                if stat.S_ISDIR(os.lstat(child).st_mode):
+                    shutil.rmtree(child)
+                else:
+                    os.unlink(child)
+            left = os.listdir(path)
+            if left:
+                raise OSError(f"в папке остались данные: {os.path.join(path, left[0])}")
+            return
         shutil.rmtree(path)
     else:
         os.unlink(path)
