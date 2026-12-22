@@ -28,12 +28,29 @@ def scope(name, args):
     return opts.version, [p for n, p in available.items() if not opts.names or n in opts.names], opts.names
 
 
+def inside(proj, f):
+    """Файл лежит в проекте, и ни одна папка от корня проекта до него не ссылка. Ссылка выше корня
+    (/tmp → /private/tmp, ~/Developer на другом диске) не мешает."""
+    base = Path(proj).absolute()
+    try:
+        rel = f.absolute().relative_to(base)
+    except ValueError:
+        return False
+    if not rel.parts or ".." in rel.parts:
+        return False
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return base.resolve() in f.resolve().parents
+
+
 def guarded(proj, paths, update, *params):
-    root = Path(proj).resolve()
     files = [Path(p) for p in paths]
     saved = {}
     try:
-        if any(f.resolve() != f.absolute() or root not in f.resolve().parents for f in files):
+        if not all(inside(proj, f) for f in files):
             return False, "путь ведёт через ссылку или за пределы проекта"
         if checked(["git", "-C", proj, "status", "--porcelain", "--",
                     *(os.path.relpath(f, proj) for f in files)]).strip():
@@ -50,7 +67,7 @@ def guarded(proj, paths, update, *params):
     finally:
         if not ok:
             for f, old in saved.items():
-                if f.resolve() != f.absolute():
+                if not inside(proj, f):
                     raise OSError(f"путь для отката изменился · {f}")
                 if old is None:
                     f.unlink(missing_ok=True)
