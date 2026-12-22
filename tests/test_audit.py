@@ -192,16 +192,18 @@ esac""")
             signals = []
             calls = []
 
+            def listen(argv, *rest, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, "p999\ncjava\nn127.0.0.1:8123\n", "")
+
             def command(argv, **kwargs):
-                if argv[0] == "lsof":
-                    return "p999\ncjava\nn127.0.0.1:8123\n"
                 calls.append(argv)
                 pid_stamp = "new" if replaced and len(calls) >= 3 else "old"
                 return f"{os.getuid()} {pid_stamp} java"
 
             flags = ["-f"] if force else []
             with patch.object(sys, "argv", ["ports", "kill", "8123", *flags]), \
-                    patch.object(mnrhlib, "checked", side_effect=command), patch.object(mnrhlib, "run", return_value=""), \
+                    patch.object(mnrhlib, "checked", side_effect=command), patch.object(mnrhlib, "result", side_effect=listen), \
+                    patch.object(mnrhlib, "run", return_value=""), \
                     patch("os.kill", side_effect=lambda pid, sig: signals.append(sig) if sig else None), \
                     patch("time.sleep"), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
                 runpy.run_path(str(CLI / "ports.py"))
