@@ -144,27 +144,31 @@ func handleScroll(_ event: CGEvent) {
         log("scroll \(what) \(continuous ? "плавная" : "щелчки") y=\(dy): \(action)")
     }
 
-    // Порядок как у Scroll Reverser: сначала DeltaAxis (macOS пересчитывает из неё
-    // остальные поля), потом точные значения, иначе пропадает плавность.
-    if stepWheel || vmul != 1 {
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: dy * vmul * (stepWheel ? wheelStep : 1))
-    }
-    if !stepWheel && vmul != 1 {
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1,
-                                  value: -event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1))
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1,
-                                   value: -event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
-        if let hid = hid, let getFloat = getFloat, let setFloat = setFloat {
+    rewriteDeltas(event, hid, vmul: vmul, hmul: hmul, step: stepWheel ? wheelStep : 1)
+}
+
+// Запись DeltaAxis заставляет macOS пересчитать FixedPt и Point из целого числа строк:
+// точные значения теряются, а знак у них уже новый. Поэтому все поля читаются до записи,
+// и порядок как у Scroll Reverser: сначала DeltaAxis, потом FixedPt и Point из сохранённых.
+func rewriteDeltas(_ event: CGEvent, _ hid: CFTypeRef?, vmul: Int64, hmul: Int64, step: Int64) {
+    if vmul != 1 || step != 1 {
+        let delta = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: delta * vmul * step)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixed * Double(vmul * step))
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: point * vmul * step)
+        if vmul != 1, let hid = hid, let getFloat = getFloat, let setFloat = setFloat {
             setFloat(hid, fieldScrollY, -getFloat(hid, fieldScrollY))
         }
     }
     if hmul != 1 {
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis2,
-                                   value: -event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2,
-                                  value: -event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2))
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2,
-                                   value: -event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
+        let delta = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
+        let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: -delta)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: -fixed)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: -point)
         if let hid = hid, let getFloat = getFloat, let setFloat = setFloat {
             setFloat(hid, fieldScrollX, -getFloat(hid, fieldScrollX))
         }
