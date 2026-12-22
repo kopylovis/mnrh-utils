@@ -82,6 +82,9 @@ test-local:
 	@./bin/mnrh doctor -h >/dev/null
 	@./bin/mnrh disk -h | grep -q "disk snapshots"
 	@! ./bin/mnrh disk snapshots -y </dev/null >/dev/null 2>&1
+	@./bin/mnrh backup status >/dev/null
+	@./bin/mnrh backup mark >/dev/null
+	@! ./bin/mnrh backup nothing >/dev/null 2>&1
 	@./bin/mnrh sim -h >/dev/null
 	@./bin/mnrh gradle -h >/dev/null
 	@./bin/mnrh gradle update </dev/null >/dev/null 2>&1; rc=$$?; test $$rc -eq 2 -o $$rc -eq 1 -o $$rc -eq 0
