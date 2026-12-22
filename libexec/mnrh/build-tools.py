@@ -27,7 +27,8 @@ assume_yes = has_flag(args, "-y", "--yes")
 SDK = android_sdk()
 REPOSITORY = "https://dl.google.com/android/repository/repository2-3.xml"
 BUILDER = os.path.join(HOME, ".gradle", "caches", "modules-2", "files-2.1", "com.android.tools.build", "builder")
-PIN = re.compile(r'(buildToolsVersion\s*=?\s*["\'])([\d.]+(?:-rc\d+)?)(["\'])')
+# buildToolsVersion "…", buildToolsVersion = "…", buildToolsVersion("…"), extra["buildToolsVersion"] = "…", set("buildToolsVersion", "…")
+PIN = re.compile(r'(buildToolsVersion["\']?\]?\s*[=(,:]?\s*["\'])([\d.]+(?:-rc\d+)?)(["\'])')
 TOML_PIN = re.compile(r'^(\s*build[-_]?[tT]ools(?:[-_]?[vV]ersion)?\s*=\s*")([\d.]+(?:-rc\d+)?)(")', re.M)
 ANDROID = re.compile(r'com\.android\.|libs\.plugins\.android|androidLibrary\s*\{|^\s*android\s*\{', re.M)
 SKIP_DIRS = {"build", ".gradle", ".git", "node_modules", ".idea", ".kotlin", "Pods"}
@@ -119,8 +120,11 @@ def in_use():
         name = os.path.basename(proj)
         for v in sorted({p[0] for p in u["pins"]}):
             used.setdefault(v, []).append(name)
-        if u["default"]:
-            d = agp_default(u["agp"]) if u["agp"] else None
+        d = agp_default(u["agp"]) if u["agp"] else None
+        # Версию ниже своего минимума AGP пропускает и собирает своей по умолчанию (в AGP это одна и та же версия).
+        # Минимум не узнали, а версии прописаны: считаем, что нужна версия AGP по умолчанию, и ее надо узнать.
+        below = any(version_key(p[0]) < version_key(d) for p in u["pins"]) if d else bool(u["agp"] and u["pins"])
+        if u["default"] or below:
             if d:
                 used.setdefault(d, []).append(f"{name} (AGP {u['agp']} по умолчанию)")
             else:
