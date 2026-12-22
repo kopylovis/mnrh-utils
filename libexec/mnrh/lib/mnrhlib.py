@@ -229,6 +229,10 @@ def projects(include_worktrees=False):
     return found
 
 
+# gradle-8.14.3-bin.zip, gradle-9.1.0-rc-1-all.zip, gradle-9.0-milestone-1-bin.zip.
+GRADLE_DIST = re.compile(r"gradle-(\d+(?:\.\d+)*(?:-[\w.-]+?)?)-(bin|all)\.zip")
+
+
 def gradle_versions_in_use():
     used = {}
     for proj in projects(include_worktrees=True):
@@ -237,14 +241,27 @@ def gradle_versions_in_use():
             text = open(props, encoding="utf-8").read()
         except OSError:
             continue
-        m = re.search(r"gradle-([\d.]+(?:-[\w.]+)?)-(bin|all)\.zip", text)
+        m = GRADLE_DIST.search(text)
         if m:
             used.setdefault(m.group(1), []).append(os.path.basename(proj))
     return used
 
 
+PRERELEASE = re.compile(r"\d+(?:\.\d+)+([-.]?(dev|snapshot|milestone|m|eap|preview|pre|alpha|a|beta|b|rc|cr)[-.]?(\d*))$",
+                        re.I)
+PRERELEASE_RANK = {"dev": -5, "snapshot": -5, "milestone": -4, "m": -4, "eap": -4, "preview": -4, "pre": -4,
+                   "alpha": -3, "a": -3, "beta": -2, "b": -2, "rc": -1, "cr": -1}
+
+
 def version_key(name):
-    return [int(n) for n in re.findall(r"\d+", name)]
+    """Ключ сортировки версий: числа по порядку, нули в конце не важны (8.0 == 8.0.0), выпуск выше своих
+    предварительных: 2.2.0-dev < -M1 < -alpha < -Beta1 < -RC < -RC2 < 2.2.0. Сравнивается и со списком чисел."""
+    m = PRERELEASE.search(name)
+    head = name[:m.start(1)] if m else name
+    nums = [int(n) for n in re.findall(r"\d+", head)]
+    while nums and nums[-1] == 0:
+        nums.pop()
+    return nums + ([PRERELEASE_RANK[m.group(2).lower()], int(m.group(3) or 0)] if m else [0])
 
 
 KOTLIN_TOML = re.compile(r'^(\s*kotlin(?:[-_]?[vV]ersion)?\s*=\s*")([^"]+)(")', re.M)
@@ -261,7 +278,7 @@ def kotlin_version_of(proj):
         except OSError:
             continue
         m = rx.search(text)
-        if m and re.fullmatch(r"\d+\.\d+\.\d+(-[\w.]+)?", m.group(2)):
+        if m and re.fullmatch(r"\d+\.\d+\.\d+(-[\w.-]+)?", m.group(2)):
             return m.group(2), path, rx
     return None
 
@@ -282,7 +299,7 @@ def konan_prebuilts():
     """{версия: [папки]} скачанных Kotlin/Native в ~/.konan."""
     found = {}
     for p in glob.glob(os.path.join(KONAN, "kotlin-native-prebuilt-*")):
-        m = re.search(r"-(\d+\.\d+\.\d+(?:-[\w.]+)?)$", os.path.basename(p))
+        m = re.search(r"-(\d+\.\d+\.\d+(?:-[\w.-]+)?)$", os.path.basename(p))
         if m:
             found.setdefault(m.group(1), []).append(p)
     return found

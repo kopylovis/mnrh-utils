@@ -9,7 +9,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (BAD, HOME, OK, agp_of, du_bytes, gradle_build_dirs, gradle_versions_in_use, has_flag,
+from mnrhlib import (BAD, GRADLE_DIST, HOME, OK, agp_of, du_bytes, gradle_build_dirs, gradle_versions_in_use, has_flag,
                      human, paint, process_commands, process_memory, projects, version_key)
 
 from project_update import guarded, scope
@@ -32,12 +32,12 @@ G = os.path.join(HOME, ".gradle")
 def installed():
     versions = {}
     for p in glob.glob(os.path.join(G, "wrapper", "dists", "gradle-*")):
-        m = re.fullmatch(r"gradle-([\d.]+)-(bin|all)", os.path.basename(p))
+        m = re.fullmatch(r"gradle-(\d+(?:\.\d+)*(?:-[\w.-]+?)?)-(bin|all)", os.path.basename(p))
         if m:
             versions.setdefault(m.group(1), {"dist": [], "cache": []})["dist"].append(p)
     for p in glob.glob(os.path.join(G, "caches", "*")):
         name = os.path.basename(p)
-        if re.fullmatch(r"\d+\.\d+(\.\d+)?", name):
+        if re.fullmatch(r"\d+\.\d+(\.\d+)?(-[\w.-]+)?", name):
             versions.setdefault(name, {"dist": [], "cache": []})["cache"].append(p)
     return versions
 
@@ -46,7 +46,7 @@ def daemons():
     mem = process_memory()
     found = {}
     for pid, cmd in process_commands().items():
-        m = re.search(r"GradleDaemon ([\d.]+)", cmd)
+        m = re.search(r"GradleDaemon (\d[\d.]*(?:-[\w.-]+)?)", cmd)
         if m:
             d = found.setdefault(m.group(1), [0, 0])
             d[0] += 1
@@ -133,7 +133,7 @@ def wrapper_info(proj):
         text = open(path, encoding="utf-8").read()
     except OSError:
         return None
-    m = re.search(r"gradle-([\d.]+(?:-[\w.]+)?)-(bin|all)\.zip", text)
+    m = GRADLE_DIST.search(text)
     return (m.group(1), m.group(2), text) if m else None
 
 
@@ -152,7 +152,7 @@ def update_one(proj, target, kind):
     props = os.path.join(proj, WRAPPER_FILES[0])
     with open(props, encoding="utf-8") as fh:
         text = fh.read()
-    text = re.sub(r"gradle-[\d.]+(?:-[\w.]+)?-(bin|all)\.zip", f"gradle-{target}-{kind}.zip", text)
+    text = GRADLE_DIST.sub(f"gradle-{target}-{kind}.zip", text)
     if "distributionSha256Sum=" in text:
         text = re.sub(r"distributionSha256Sum=\S*", f"distributionSha256Sum={sha}", text)
     with open(props, "w", encoding="utf-8") as fh:
