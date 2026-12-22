@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 from mnrhlib import (BAD, OK, du_bytes, has_flag, human, konan_prebuilts, konan_unused, kotlin_version_of,
-                     kotlin_versions_in_use, paint, projects, version_key)
+                     kotlin_versions_in_use, kotlin_versions_of, paint, projects, version_key)
 
 from project_update import guarded, scope
 
@@ -114,13 +114,20 @@ def update():
     target = target or latest()
     if not target:
         sys.exit("Не узнал последнюю версию Kotlin: нет сети? Укажи сам: mnrh kotlin update --version 2.4.21")
-    behind = []
+    behind, manual = [], []
     for proj in selected:
         info = kotlin_version_of(proj)
         if info and version_key(info[0]) < version_key(target):
             behind.append((proj, info[0]))
+        elif not info and any(version_key(v) < version_key(target) for v in kotlin_versions_of(proj)):
+            manual.append(os.path.basename(proj))
+    if manual:
+        print(paint(f"Не обновляю сам: {', '.join(manual)}. Kotlin там задан не в libs.versions.toml и не в plugins {{}} "
+                    "корневых build.gradle.kts и settings.gradle.kts (Groovy, classpath, ext, вложенная папка) — "
+                    "поправь руками.", "33"))
     if not behind:
-        print(f"Все проекты уже на Kotlin {target} или новее." if not names else "Среди названных отстающих нет.")
+        if not manual:
+            print(f"Все проекты уже на Kotlin {target} или новее." if not names else "Среди названных отстающих нет.")
         return
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and not assume_yes
     if interactive:
