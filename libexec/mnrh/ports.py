@@ -5,7 +5,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import checked, DEV, OK, WARN, BAD, has_flag, paint, run, tilde
+from mnrhlib import checked, DEV, OK, WARN, BAD, has_flag, paint, result, run, tilde
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "kill", "-a", "--all")):
@@ -45,10 +45,22 @@ def describe(cmd, name):
     return name
 
 
+def lsof_listen():
+    proc = result(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=30)
+    if proc.returncode == 1 and not proc.stdout.strip():
+        # Код 1 без вывода lsof дает и когда никто не слушает. Рабочий lsof всегда видит свой процесс.
+        me = f"p{os.getpid()}"
+        if me in run(["lsof", "-a", "-p", str(os.getpid()), "-d", "cwd", "-F", "p"]).split():
+            return ""
+    if proc.returncode:
+        raise OSError("lsof · " + ("таймаут" if proc.returncode == 124 else f"код {proc.returncode}"))
+    return proc.stdout
+
+
 def listeners():
     found = {}
     pid = cmd = None
-    for line in checked(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=30).splitlines():
+    for line in lsof_listen().splitlines():
         tag, value = line[:1], line[1:]
         if tag == "p":
             pid = int(value)
