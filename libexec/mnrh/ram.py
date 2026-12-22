@@ -378,7 +378,8 @@ def launchd_jobs():
 
 
 def gradle_version(cmd):
-    match = re.search(r"GradleDaemon (\d+\.\d+(?:\.\d+)?)", cmd)
+    # 9.1.0-rc-1 и 9.0-milestone-1 целиком: иначе демон проекта на RC сошел бы за демон ненужного 9.1.0
+    match = re.search(r"GradleDaemon (\d+(?:\.\d+)+(?:-[\w.-]+)?)", cmd)
     return match[1] if match else None
 
 
