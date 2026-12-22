@@ -1,5 +1,6 @@
 """Главное меню, подменю команд и справка по share/mnrh/commands.tsv."""
 import os
+import re
 import shlex
 import sys
 
@@ -60,16 +61,21 @@ def show_help(items, version, full):
     print("  mnrh <команда> -h    справка по команде")
 
 
+# значения, которых можно ввести несколько через пробел или запятую: каждое станет своим аргументом
+MANY = {"порт"}
+
+
 def ask(action, screen, title="", note=()):
     if "<" not in action:
         return shlex.split(action)
     out = []
     for p in shlex.split(action.replace("<", "'<").replace(">", ">'")):
         if p.startswith("<") and p.endswith(">"):
-            value = screen.ask(p[1:-1], title=title, note=note)
-            if not value or not value.strip():
+            value = (screen.ask(p[1:-1], title=title, note=note) or "").strip()
+            if not value:
                 return None
-            out.append(value)
+            # «8080 » или «Telegram » с пробелом в конце команда не узнала бы
+            out += [v for v in re.split(r"[\s,]+", value) if v] if p[1:-1] in MANY else [value]
         else:
             out.append(p)
     return out
