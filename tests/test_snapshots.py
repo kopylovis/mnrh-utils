@@ -106,6 +106,22 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(tm.manage(), 0)
                 self.assertEqual(delete.call_count, calls)
 
+    def test_offer_after_cleanup(self):
+        kept = SNAP._replace(purgeable=False)
+        for snaps, tty, running, answers, results, calls, code in [
+                ([SNAP], False, False, [], [], 0, 0), ([kept], True, False, [], [], 0, 0), (None, True, False, [], [], 0, 0),
+                ([SNAP], True, True, [], [], 0, 0), ([SNAP], True, None, [], [], 0, 0),
+                ([SNAP], True, False, ["keep"], [], 0, 0), ([SNAP, kept, SNAP], True, False, ["delete"], [0, 0], 2, 0),
+                ([SNAP, SNAP], True, False, ["delete"], [1, 0], 2, 1)]:
+            with patch.object(dt, "measure", return_value=SPACE), patch.object(tm, "backup_running", return_value=running), \
+                    patch.object(tm, "delete_one", side_effect=results) as delete, \
+                    patch.object(sys.stdin, "isatty", return_value=tty), patch.object(sys.stdout, "isatty", return_value=tty), \
+                    patch.object(menu, "choice", side_effect=answers) as choice:
+                self.assertEqual(tm.offer(snaps), code)
+                self.assertEqual(delete.call_count, calls)
+                if answers:
+                    self.assertEqual((choice.call_args[0][1][0][0], choice.call_args[1]), ("keep", {"back": "keep"}))
+
 
 if __name__ == "__main__":
     unittest.main()

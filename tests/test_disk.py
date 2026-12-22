@@ -156,10 +156,15 @@ class DiskTest(unittest.TestCase):
         out = io.StringIO()
         with patch.object(snapshots, "local_snapshots", return_value=[snap]), \
                 patch.object(snapshots, "matching_snapshot", return_value=snap) as match, \
-                patch.object(snapshots, "delete_one") as delete, redirect_stdout(out):
+                patch.object(snapshots, "delete_one") as delete, patch.object(snapshots, "offer", return_value=0) as offer, \
+                redirect_stdout(out):
             self.assertEqual(disk.run_cleanup(disk.plan([item])), 0)
             match.assert_called_once_with([snap], [str(path)])
             delete.assert_not_called()
+            offer.assert_not_called()
+            again = disk.Item(disk.SAFE, "cache", [str(self.write("cache/again"))], size=6000000)
+            self.assertEqual(disk.run_cleanup([again], ask=True), 0)
+            offer.assert_called_once_with([snap])
         self.assertFalse(path.exists())
         self.assertIn("удерживать блоки", out.getvalue())
         self.assertIn(snap.date, out.getvalue())

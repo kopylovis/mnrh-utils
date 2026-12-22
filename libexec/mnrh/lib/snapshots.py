@@ -115,6 +115,28 @@ def delete_one(snapshot):
     return 0
 
 
+def offer(snapshots):
+    """После очистки: удалить снимки, которые могут держать удаленные файлы. Только в терминале и с подтверждением."""
+    from menu import choice
+
+    allowed = [s for s in snapshots or [] if s.purgeable]
+    if not allowed or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return 0
+    if backup_running() is not False:
+        print("Идёт резервное копирование или его состояние неизвестно. Позже · mnrh disk snapshots")
+        return 0
+    dates = ", ".join(s.date for s in allowed)
+    print(f"Локальные снимки · {dates}\nПосле удаления восстановить файлы из них не получится.")
+    title = "Удалить снимок, чтобы место освободилось сейчас?" if len(allowed) == 1 else \
+        "Удалить снимки, чтобы место освободилось сейчас?"
+    if choice(title, [("keep", "Оставить"), ("delete", "Удалить")], back="keep") != "delete":
+        return 0
+    before = dt.measure()
+    failed = sum(delete_one(snap) for snap in allowed)
+    print(dt.space_report(before, dt.measure()))
+    return 1 if failed else 0
+
+
 def manage():
     from menu import choice, pick
 

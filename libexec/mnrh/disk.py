@@ -1061,7 +1061,7 @@ def plan(chosen):
     return pending
 
 
-def run_cleanup(chosen, skipped=0):
+def run_cleanup(chosen, skipped=0, ask=False):
     opened = dt.open_paths() if any(it.guard for it in chosen) else None
     sys.stdout.flush()
     removed = []
@@ -1105,6 +1105,8 @@ def run_cleanup(chosen, skipped=0):
             print(paint(snapshots.warning(local), "33"))
         if local:
             print("macOS освобождает это место по мере необходимости. Просмотр · mnrh disk snapshots")
+            if ask and removed:
+                failed += snapshots.offer(local)
     if trashed:
         print(f"В Корзине ещё {dt.gb(trashed)}. Место освободится после её очистки.")
     return 1 if failed or skipped else 0
@@ -1245,7 +1247,7 @@ def main():
         if answer == "quit":
             print("Ничего не удалено.")
             sys.exit(0)
-    sys.exit(run_cleanup(pending, skipped=len(chosen) - len(pending)))
+    sys.exit(run_cleanup(pending, skipped=len(chosen) - len(pending), ask=True))
 
 
 if __name__ == "__main__":
