@@ -7,7 +7,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import apple_updates, brew_check, checked, HOME, OK, WARN, gradle_versions_in_use, has_flag, paint, settings_path, version_key
+from mnrhlib import (apple_updates, android_sdk, brew_check, checked, OK, WARN, gradle_versions_in_use, has_flag, paint,
+                     settings_path, version_key)
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or args:
@@ -15,7 +16,7 @@ if has_flag(args, "-h", "--help") or args:
     print("                Gradle в проектах. Только показывает, ничего не ставит (нужна сеть, до двух минут)")
     sys.exit(0 if has_flag(args, "-h", "--help") else 2)
 
-SDK = os.environ.get("ANDROID_HOME") or os.path.join(HOME, "Library", "Android", "sdk")
+SDK = android_sdk()
 STUDIO = "/Applications/Android Studio.app"
 
 
@@ -33,10 +34,14 @@ def android():
         info["studio"] = p.get("CFBundleShortVersionString")
     except OSError:
         pass
-    managers = sorted(glob.glob(os.path.join(SDK, "cmdline-tools", "*", "bin", "sdkmanager")))
-    latest = [m for m in managers if "/latest/" in m]
-    manager = (latest or managers or [None])[0]
-    info["tools"] = os.path.basename(os.path.dirname(os.path.dirname(manager))) if manager else None
+    tools = {}
+    for m in glob.glob(os.path.join(SDK, "cmdline-tools", "*", "bin", "sdkmanager")) if SDK else []:
+        folder = os.path.dirname(os.path.dirname(m))
+        tools[m] = (os.path.basename(folder), tools_revision(folder))
+    # Папка latest — та, что ставит SDK Manager; bootstrap — временная копия, берем ее, только если других нет.
+    manager = max(tools, key=lambda m: (tools[m][0] != "bootstrap", tools[m][0] == "latest",
+                                        version_key(tools[m][1] or "0")), default=None)
+    info["tools"] = (tools[manager][1] or tools[manager][0]) if manager else None
     if manager:
         env = dict(os.environ)
         jbr = os.path.join(STUDIO, "Contents", "jbr", "Contents", "Home")
@@ -50,6 +55,16 @@ def android():
         info["updates"] = [re.sub(r"\s*\|\s*", " ", l).strip() for l in updates.splitlines()
                            if "|" in l and not l.strip().startswith(("ID", "--", "Path"))]
     return info
+
+
+def tools_revision(folder):
+    """Pkg.Revision из source.properties: имя папки (latest, 19.0, bootstrap) о версии не говорит."""
+    try:
+        with open(os.path.join(folder, "source.properties"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r"^Pkg\.Revision\s*=\s*(\S+)", f.read(), re.M)
+    except OSError:
+        return None
+    return m.group(1) if m else None
 
 
 def gradle_latest():
@@ -111,14 +126,14 @@ if "Android" in errors:
     print("  Данные SDK недоступны")
 elif droid.get("tools") is None:
     print(f"  {WARN} Нет command-line tools: SDK Manager → SDK Tools → Android SDK Command-line Tools (latest)")
-elif droid.get("old_tools") or droid.get("tools") != "latest":
+elif droid.get("old_tools"):
     print(f"  {WARN} Command-line tools устарели ({droid['tools']}): не понимают новый формат SDK.")
     print(paint("  Поставить свежие: SDK Manager → SDK Tools → Android SDK Command-line Tools (latest)", "2"))
 if droid.get("updates"):
     print(f"  {WARN} Обновления SDK: {len(droid['updates'])}")
     for u in droid["updates"][:10]:
         print(paint(f"    {u}", "2"))
-elif droid.get("tools") == "latest" and not droid.get("old_tools"):
+elif droid.get("tools") and not droid.get("old_tools"):
     print(f"  {OK} SDK свежий")
 
 section("Gradle в проектах")
