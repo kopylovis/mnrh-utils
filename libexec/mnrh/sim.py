@@ -19,10 +19,24 @@ if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "stop",
 cmd = args[0] if args else "status"
 
 
+def moment(stamp):
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def last_used(d):
+    """Когда устройство запускали: новые simctl пишут lastUsedAt, старые lastBootedAt. Берем более позднее."""
+    stamps = [s for s in (d.get("lastUsedAt"), d.get("lastBootedAt")) if moment(s)]
+    return max(stamps, key=moment) if stamps else None
+
+
 def ago(stamp):
-    if not stamp:
+    when = moment(stamp) if stamp else None
+    if not when:
         return "ни разу", None
-    days = (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).days
+    days = (datetime.now(timezone.utc) - when).days
     return ("сегодня" if days == 0 else f"{days} дн. назад"), days
 
 
@@ -52,7 +66,7 @@ def status():
     print(f"\n{paint('Устройства:', '1')} {len(flat)}, данные на диске {human(data)}"
           + (f", без runtime: {len(unavailable)}" + paint("   -> mnrh sim clean", "2") if unavailable else ""))
     for rt, d in sorted(flat, key=lambda x: -x[1].get("dataPathSize", 0)):
-        when, _ = ago(d.get("lastBootedAt"))
+        when, _ = ago(last_used(d))
         print(f"  {human(d.get('dataPathSize', 0)):>9}  {d['name']:<24} запуск: {when}")
 
     if runtimes:
