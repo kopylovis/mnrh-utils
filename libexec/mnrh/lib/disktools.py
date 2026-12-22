@@ -85,6 +85,33 @@ def direct_path(path, root):
             os.path.join(os.path.realpath(root), os.path.relpath(path, root)))
 
 
+def newest_mtime(path, depth=3, limit=5000):
+    """Самое свежее изменение в папке: она сама и записи не глубже depth уровней, всего не больше limit записей.
+    Сборка и индексация меняют вложенные папки (Build/, Logs/Build, Index.noindex), а не верхнюю."""
+    newest = os.lstat(path).st_mtime
+    level, seen = [path], 0
+    for _ in range(depth):
+        deeper = []
+        for folder in level:
+            try:
+                listing = os.scandir(folder)
+            except OSError:
+                continue
+            with listing:
+                for entry in listing:
+                    seen += 1
+                    if seen > limit:
+                        return newest
+                    try:
+                        newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+                        if entry.is_dir(follow_symlinks=False):
+                            deeper.append(entry.path)
+                    except OSError:
+                        pass
+        level = deeper
+    return newest
+
+
 def check_absent(path):
     try:
         os.lstat(path)

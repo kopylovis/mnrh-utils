@@ -210,6 +210,24 @@ class DiskTest(unittest.TestCase):
         with self.assertRaises(OSError):
             dt.check_absent(str(cache))
 
+    def test_derived_data_idle_from_contents_and_xcode_guard(self):
+        derived = self.root / "Library/Developer/Xcode/DerivedData"
+        old = time.time() - 30 * 86400
+        for name in ("Active-abcdefghijklmnopqrstuvwxyzab", "Stale-abcdefghijklmnopqrstuvwxyzab"):
+            for part in ("info.plist", "Build/Intermediates.noindex/x", "Logs/Build/a.xcactivitylog"):
+                self.write(derived / name / part)
+            for root, dirs, files in os.walk(derived / name, topdown=False):
+                for entry in dirs + files + [""]:
+                    os.utime(os.path.join(root, entry), (old, old))
+        log = derived / "Active-abcdefghijklmnopqrstuvwxyzab/Logs/Build"
+        os.utime(log, None)
+        os.utime(derived / "Active-abcdefghijklmnopqrstuvwxyzab", (old, old))
+        disk.scan_simple_caches()
+        parts = {it.label.split(",")[0]: it for it in disk.items if it.group == "Xcode DerivedData"}
+        self.assertFalse(parts["Active"].marked)
+        self.assertTrue(parts["Stale"].marked)
+        self.assertTrue(all(it.app == "Xcode" for it in parts.values()))
+
 
 if __name__ == "__main__":
     unittest.main()

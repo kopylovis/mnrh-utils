@@ -465,12 +465,12 @@ def scan_simple_caches():
     for p in sorted(glob.glob(f"{L}/Developer/Xcode/DerivedData/*")):
         name = re.sub(r"-[a-z]{28}$", "", os.path.basename(p))
         try:
-            idle = days_since(os.path.getmtime(p))
+            idle = days_since(dt.newest_mtime(p))
         except OSError:
             idle = None
         derived.append((f"{name}, менялся {ago(idle)}" if idle is not None else name, [p],
                         idle is None or idle >= 7))
-    add_group(SAFE, "Xcode DerivedData", derived,
+    add_group(SAFE, "Xcode DerivedData", derived, app="Xcode",
               hint="Xcode пересоберет и переиндексирует, заранее отмечено то, что не менялось 7+ дн.")
     add(SAFE, "кеш npm", [os.path.join(HOME, ".npm", "_cacache"), os.path.join(HOME, ".npm", "_npx")])
     add(SAFE, "кеши pip, SwiftPM, CocoaPods",
