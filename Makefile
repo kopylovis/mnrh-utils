@@ -17,10 +17,7 @@ test:
 
 .PHONY: test-local
 test-local:
-	@/usr/bin/python3 -B tests/test_disk.py
-	@/usr/bin/python3 -B tests/test_snapshots.py
-	@/usr/bin/python3 -B tests/test_ram.py
-	@/usr/bin/python3 -B tests/test_audit.py
+	@for t in tests/test_*.py; do /usr/bin/python3 -B "$$t" || exit 1; done
 	@bash -n bin/mnrh
 	@for f in libexec/mnrh/*.py libexec/mnrh/lib/*.py; do /usr/bin/python3 -m py_compile "$$f" || exit 1; done
 	@./bin/mnrh help >/dev/null
