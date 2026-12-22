@@ -54,9 +54,10 @@ UNITS = {"B": 1 / 1048576, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1048576}
 BUSY_CPU = 5.0
 
 
-def run(cmd, timeout=30):
+def run(cmd, timeout=30, **env):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=parse_env()).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              env=dict(parse_env(), **env)).stdout
     except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError):
         return ""
 
@@ -127,7 +128,8 @@ def classify(cmd, exe=""):
 
 
 def process_table():
-    out = run(["ps", "-ww", "-axo", "pid=,ppid=,uid=,pcpu=,etime=,lstart=,time=,tty=,command="])
+    # lstart пишется по LC_TIME: в ru_RU это «вторник, 22 декабря 2026 г. 09:48:26», 6 слов вместо 5, и колонки съезжают.
+    out = run(["ps", "-ww", "-axo", "pid=,ppid=,uid=,pcpu=,etime=,lstart=,time=,tty=,command="], LC_TIME="C")
     table = {}
     for line in out.splitlines():
         p = line.split(None, 12)
@@ -662,7 +664,10 @@ def request_stop(t):
                 other["uid"] == os.getuid() and re.search(r"(?:^|/)java\s", other["cmd"]) and
                 re.search(r"\bGradle(?:WrapperMain|WorkerMain|Main)\b", other["cmd"]) for other in table.values()):
             return False
-        os.kill(int(t["pid"]), signal.SIGTERM)
+        try:
+            os.kill(int(t["pid"]), signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # успел завершиться сам между проверкой и сигналом
         return True
     if t["key"] == "app":
         table = process_table()
@@ -804,21 +809,53 @@ IDLE_WANTED = 30 * 60 * 1000
 IDLE_DEFAULT = 3 * 3600 * 1000
 
 
+def logical_lines(text):
+    """Логические строки .properties: (ключ, значение, номера физических строк). Строка с нечётным числом
+    обратных слэшей в конце продолжается на следующей; комментарии не продолжаются."""
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        start, line = i, lines[i].lstrip(" \t\f")
+        i += 1
+        if not line or line.startswith(("#", "!")):
+            continue
+        while (len(line) - len(line.rstrip("\\"))) % 2 and i < len(lines):
+            line = line[:-1] + lines[i].lstrip(" \t\f")
+            i += 1
+        if (len(line) - len(line.rstrip("\\"))) % 2:
+            line = line[:-1]
+        key, value = split_prop(line)
+        yield key, value, range(start, i)
+
+
+def split_prop(line):
+    """Ключ кончается на первом неэкранированном =, : или пробеле, как в java.util.Properties."""
+    n = 0
+    while n < len(line) and line[n] not in "=: \t\f":
+        n += 2 if line[n] == "\\" else 1
+    key, rest = line[:n], line[n:].lstrip(" \t\f")
+    if rest[:1] in ("=", ":"):
+        rest = rest[1:].lstrip(" \t\f")
+    return unescape(key), unescape(rest.rstrip(" \t\f"))
+
+
+def unescape(text):
+    codes = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+
+    def one(m):
+        c = m.group(1)
+        return chr(int(c[1:], 16)) if len(c) == 5 else codes.get(c, c)
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", one, text)
+
+
 def read_props(path):
     """Только ключи и значения gradle.properties; остальное в файле (пароли и т.п.) никуда не выводится."""
-    props = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+            text = f.read()
     except OSError:
         return None
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith(("#", "!")) or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        props[key.strip()] = value.strip().replace("\\=", "=").replace("\\:", ":")
-    return props
+    return {key: value for key, value, _ in logical_lines(text)}
 
 
 def xmx_mb(text):
@@ -908,18 +945,27 @@ def tune():
 
 
 def write_prop(path, key, value):
-    """Меняет строку key=... на месте или дописывает в конец; остальные строки и права файла не трогает."""
+    """Меняет строку key=... на месте или дописывает в конец; остальные строки и права файла не трогает.
+    Ключ ищется так же, как его читает read_props; ссылка на файл остаётся ссылкой, пишется её цель."""
+    path = os.path.realpath(path)
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
     except FileNotFoundError:
         text = ""
-    rx = re.compile(r"^[ \t]*" + re.escape(key) + r"[ \t]*[=:].*$", re.M)
-    if rx.search(text):
-        text = rx.sub(lambda _: f"{key}={value}", text, count=1)
+    found = [rows for k, _, rows in logical_lines(text) if k == key]
+    if found:
+        lines = text.splitlines(keepends=True)
+        for rows in reversed(found):
+            end = lines[rows[-1]][len(lines[rows[-1]].rstrip("\r\n")):] or "\n"
+            lines[rows[0]:rows[-1] + 1] = [f"{key}={value}{end}"] if rows is found[0] else []
+        text = "".join(lines)
     else:
         if text and not text.endswith("\n"):
             text += "\n"
+        tail = text.rstrip("\r\n")
+        if (len(tail) - len(tail.rstrip("\\"))) % 2:
+            text += "\n"  # пустая строка обрывает продолжение, иначе наши строки приклеятся к последнему значению
         text += f"# mnrh ram tune: демон Gradle уходит через 30 минут простоя\n{key}={value}\n"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".mnrh-tmp"
