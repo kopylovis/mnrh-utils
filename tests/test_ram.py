@@ -1,6 +1,7 @@
 import io
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -170,7 +171,59 @@ class RamTests(unittest.TestCase):
             self.assertIn(text, out.getvalue())
 
 
+    def test_process_gone_before_signal(self):
+        daemon = row(80001, JAVA, GRADLE)
+        t = ram.find_targets([daemon])[0]
+        self.kill.side_effect = ProcessLookupError()
+        with patch.object(ram, "process_table", return_value={"80001": daemon}), \
+                patch.object(ram, "ancestors", return_value=set()):
+            self.assertTrue(ram.request_stop(t))
+        out = io.StringIO()
+        with patch.object(ram, "collect", return_value=[daemon]), patch.object(ram, "ancestors", return_value=set()), \
+                patch.object(ram, "process_table", side_effect=[{"80001": daemon}, {"1": row(1, "launchd")}]), \
+                patch.object(ram.time, "sleep"), redirect_stdout(out):
+            self.assertEqual(ram.stop([t]), 0)
+        self.assertIn("ошибок 0", out.getvalue())
+
+
+class PropsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def test_java_properties_syntax(self):
+        file = self.dir / "gradle.properties"
+        file.write_text("# note \\\nhidden=1\n  org.gradle.jvmargs = -Xmx4g \\\n    -Dfile.encoding=UTF-8\n"
+                        "kotlin.daemon.jvmargs:-Xmx2g\norg.gradle.daemon.idletimeout 10800000  \na\\=b=c\n")
+        self.assertEqual(ram.read_props(str(file)), {
+            "hidden": "1", "org.gradle.jvmargs": "-Xmx4g -Dfile.encoding=UTF-8", "kotlin.daemon.jvmargs": "-Xmx2g",
+            "org.gradle.daemon.idletimeout": "10800000", "a=b": "c"})
+
+    def test_write_matches_read(self):
+        real = self.dir / "real.properties"
+        real.write_text("org.gradle.daemon.idletimeout 10800000\norg.gradle.jvmargs=-Xmx4g \\\n  -Dx=1\nlast=a\\")
+        link = self.dir / "gradle.properties"
+        link.symlink_to(real)
+        ram.write_prop(str(link), "org.gradle.jvmargs", "-Xmx2g")
+        ram.write_prop(str(link), ram.IDLE_KEY, "1800000")
+        ram.write_prop(str(link), "new.key", "1")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(ram.read_props(str(link)), {
+            ram.IDLE_KEY: "1800000", "org.gradle.jvmargs": "-Xmx2g", "last": "a", "new.key": "1"})
+        self.assertEqual(real.read_text().splitlines()[:2], [f"{ram.IDLE_KEY}=1800000", "org.gradle.jvmargs=-Xmx2g"])
+
+
 class MacTest(unittest.TestCase):
+    def test_ps_time_format(self):
+        with patch.object(ram, "run", return_value="") as run:
+            ram.process_table()
+        self.assertEqual(run.call_args.kwargs, {"LC_TIME": "C"})
+        line = "80001 1 501 0.0 01:00 Tue Dec 22 09:48:26 2026 0:01.50 ttys007 " + JAVA
+        with patch.object(ram, "run", return_value=line):
+            proc = ram.process_table()["80001"]
+        self.assertEqual((proc["start"], proc["tty"], proc["ticks"]), ("Tue Dec 22 09:48:26 2026", "ttys007", 1.5))
+
     def test_frontmost_format(self):
         for response in ['"pid"=421', '    pid = 421 !cgsConnection', 'pid=421']:
             with patch.object(ram, "run", side_effect=["ASN:0x1", response]):
