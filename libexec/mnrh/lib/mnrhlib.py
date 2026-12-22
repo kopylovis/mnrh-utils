@@ -1,3 +1,4 @@
+import functools
 import glob
 import json
 import os
@@ -233,17 +234,39 @@ def projects(include_worktrees=False):
 GRADLE_DIST = re.compile(r"gradle-(\d+(?:\.\d+)*(?:-[\w.-]+?)?)-(bin|all)\.zip")
 
 
+SKIP_DIRS = {"build", "node_modules", "Pods", "DerivedData", "vendor"}
+
+
+@functools.lru_cache(maxsize=None)
+def project_dirs(proj, depth=3):
+    """[(папка, файлы)]: сам проект и подпапки до depth уровней. Flutter, React Native и монорепозитории держат
+    Gradle в android/ или apps/*/. Без build/, node_modules/, Pods/ и скрытых папок."""
+    found = []
+    for root, dirs, files in os.walk(proj):
+        level = 0 if root == proj else os.path.relpath(root, proj).count(os.sep) + 1
+        dirs[:] = sorted(d for d in dirs if level < depth and not d.startswith(".") and d not in SKIP_DIRS)
+        found.append((root, tuple(files)))
+    return tuple(found)
+
+
+def project_label(proj, path):
+    rel = os.path.relpath(path, proj)
+    return os.path.basename(proj) + ("" if rel == "." else "/" + rel)
+
+
 def gradle_versions_in_use():
+    """{версия: [проекты]} из gradle-wrapper.properties в корне проекта и во вложенных папках (android/ и т. п.)."""
     used = {}
     for proj in projects(include_worktrees=True):
-        props = os.path.join(proj, "gradle", "wrapper", "gradle-wrapper.properties")
-        try:
-            text = open(props, encoding="utf-8").read()
-        except OSError:
-            continue
-        m = GRADLE_DIST.search(text)
-        if m:
-            used.setdefault(m.group(1), []).append(os.path.basename(proj))
+        for root, _ in project_dirs(proj):
+            try:
+                with open(os.path.join(root, "gradle", "wrapper", "gradle-wrapper.properties"), encoding="utf-8") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            m = GRADLE_DIST.search(text)
+            if m:
+                used.setdefault(m.group(1), []).append(project_label(proj, root))
     return used
 
 
@@ -274,7 +297,8 @@ def kotlin_version_of(proj):
                     ("settings.gradle.kts", KOTLIN_PLUGIN)):
         path = os.path.join(proj, rel)
         try:
-            text = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
         except OSError:
             continue
         m = rx.search(text)
@@ -283,12 +307,53 @@ def kotlin_version_of(proj):
     return None
 
 
+KOTLIN_FILES = {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties"}
+KOTLIN_ANY = [
+    # kotlin("jvm") version "…", id("org.jetbrains.kotlin.android") version "…", id 'org.jetbrains.kotlin.jvm' version '…'
+    re.compile(r"""(?:kotlin\(\s*["'][\w.-]+["']\s*\)|\bid\s*\(?\s*["']org\.jetbrains\.kotlin\.[\w.-]+["']\s*\)?)"""
+               r"""\s*version\s*\(?\s*["']([^"'$]+)["']"""),
+    # classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:…"), classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:…'
+    re.compile(r"""["']org\.jetbrains\.kotlin:kotlin-gradle-plugin:([^"'$]+)["']"""),
+    # ext.kotlin_version = '…', val kotlinVersion = "…", extra["kotlin_version"] = "…", kotlin_version=… в gradle.properties
+    re.compile(r"""\bkotlin[_.-]?[vV]ersion["']?\s*\]?\s*=\s*["']?(\d[^"'\s$]*)""", re.M),
+    # libs.versions.toml: kotlin-gradle-plugin = "…", kotlinPlugin = "…"
+    re.compile(r'^\s*kotlin(?:[-_]?(?:gradle[-_]?plugin|plugin|lang))?\s*=\s*"([^"]+)"', re.M | re.I),
+]
+KOTLIN_TOML_ENTRY = re.compile(r"""^.*["']org\.jetbrains\.kotlin(?:[.:][\w.-]+)?["'].*$""", re.M)
+
+
+def kotlin_versions_of(proj):
+    """Все версии Kotlin, которые нашлись в проекте и его вложенных Gradle-сборках, в любой форме записи.
+    Для очистки: лишняя версия оставит Kotlin/Native на диске, пропущенная удалит нужный."""
+    found = set()
+    for root, files in project_dirs(proj):
+        paths = [os.path.join(root, f) for f in files if f in KOTLIN_FILES or f.endswith(".versions.toml")]
+        for path in paths:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as stream:
+                    text = stream.read()
+            except OSError:
+                continue
+            versions = [m.group(1) for rx in [KOTLIN_TOML] + KOTLIN_ANY for m in rx.finditer(text)]
+            if path.endswith(".toml"):
+                for line in KOTLIN_TOML_ENTRY.findall(text):
+                    m = re.search(r'version\.ref\s*=\s*"([\w.-]+)"', line)
+                    if m:
+                        ref = re.search(rf'^\s*{re.escape(m.group(1))}\s*=\s*"([^"]+)"', text, re.M)
+                        versions += [ref.group(1)] if ref else []
+                    versions += re.findall(r'\bversion\s*=\s*"([^"]+)"', line)
+            found.update(v for v in versions if re.fullmatch(r"\d+\.\d+\.\d+(-[\w.-]+)?", v))
+    info = kotlin_version_of(proj)
+    if info:
+        found.add(info[0])
+    return found
+
+
 def kotlin_versions_in_use():
     used = {}
     for proj in projects(include_worktrees=True):
-        info = kotlin_version_of(proj)
-        if info:
-            used.setdefault(info[0], []).append(os.path.basename(proj))
+        for v in kotlin_versions_of(proj):
+            used.setdefault(v, []).append(os.path.basename(proj))
     return used
 
 
