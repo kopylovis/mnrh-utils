@@ -32,6 +32,8 @@ mnrh disk clean -n    показать план автоматической о�
 mnrh disk clean       отметить, что удалить, и удалить (-y — только безопасное, без вопросов)
 mnrh disk snapshots   локальные снимки Time Machine, просмотр и удаление по одному
 mnrh disk top         куда ушло место на всем диске; mnrh disk top <папка> — что внутри
+mnrh backup status    какие кеши и сборки Time Machine пропускает, а какие ещё копирует
+mnrh backup mark      пометить их, чтобы не копировались; on помечать новые раз в час, off выключить
 mnrh sim status       запущенные симуляторы, устройства и runtime с размерами
 mnrh sim stop         остановить все симуляторы
 mnrh sim clean -n     показать устройства без runtime, --runtimes добавляет старые среды
@@ -464,6 +466,22 @@ HID-событие с id устройства, а по id в IORegistry видн
 - `mnrh scroll test` 20 секунд показывает каждое событие: мышь или трекпад, что сделано.
 - Лог: `~/Library/Logs/mnrh-scroll.log`, состояние: `~/.cache/mnrh/scroll.json`.
 - `off` убирает из автозапуска, `remove` ещё удаляет помощника и сбрасывает доступ.
+
+## Что `mnrh backup` убирает из Time Machine
+
+`mnrh backup mark` ставит ту же метку, что `tmutil addexclusion`, на папки, которые скачиваются
+или собираются заново.
+
+- Кеши и дистрибутивы в `~/.gradle`, `~/.konan`, `~/.npm`, пакеты PlatformIO, Android SDK,
+  DerivedData, iOS DeviceSupport и кеши симуляторов.
+- В проектах `build`, `.gradle`, `.kotlin`, `.build`, `node_modules`, `DerivedData`, `Pods` и
+  `Library` проектов Unity. Только если папку игнорирует git и в ней нет файлов под его учётом.
+
+`gradle.properties`, `init.d`, ключи adb, `debug.keystore` и архивы Xcode остаются в копии.
+
+Метка хранится в атрибуте папки, поэтому новая папка на месте удалённой её не получает.
+`mnrh backup on` включает службу `com.mnrh.backup`, которая раз в час помечает новые папки.
+Локальные снимки macOS делает со всего тома, метки на них не действуют, см. `mnrh disk snapshots`.
 
 ## Что показывает `mnrh sleep`
 

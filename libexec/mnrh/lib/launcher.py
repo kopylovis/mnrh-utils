@@ -87,7 +87,7 @@ def dim(text):
 
 # значки только шириной в две клетки и без VS16, иначе едут рамки меню
 ICONS = {"ssh": "🔑", "ram": "🧠",
-         "disk": "💽", "gradle": "🐘", "kotlin": "🟣", "build-tools": "🔨", "sim": "📱",
+         "disk": "💽", "backup": "💾", "gradle": "🐘", "kotlin": "🟣", "build-tools": "🔨", "sim": "📱",
          "doctor": "🏥", "fix": "🔧", "path": "🧭", "outdated": "⏰", "login": "🚪", "sleep": "😴", "scroll": "🐭",
          "nomusic": "🔇", "uninstall": "🧹", "ports": "🔌"}
 
