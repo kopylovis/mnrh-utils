@@ -239,5 +239,14 @@ class MacTest(unittest.TestCase):
         self.assertEqual(result[0]["mem"], 1024)
 
 
+class GradleVersionTest(unittest.TestCase):
+    def test_daemon_version_keeps_prerelease(self):
+        base = "/usr/bin/java -cp gradle-daemon-main.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon "
+        self.assertEqual(ram.gradle_version(base + "9.1.0-rc-1"), "9.1.0-rc-1")
+        self.assertEqual(ram.gradle_version(base + "9.0-milestone-1"), "9.0-milestone-1")
+        self.assertEqual(ram.gradle_version(base + "8.14.3"), "8.14.3")
+        self.assertIsNone(ram.gradle_version("/usr/bin/java -jar other.jar"))
+
+
 if __name__ == "__main__":
     unittest.main()
