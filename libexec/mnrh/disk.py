@@ -344,7 +344,9 @@ def scan_avds():
         images.update(os.path.normpath(ref.strip()) for ref in refs)
         days = days_since(avd_last_run(avd))
         if days >= AVD_IDLE_DAYS:
+            # Эмулятор и так предлагается удалить целиком, его данные отдельно не показываем.
             idle.append((f"{name}, не запускался {days} дн.", [avd, os.path.join(avd_dir, name + ".ini")], name))
+            continue
         data = glob.glob(os.path.join(avd, "userdata-qemu.img*")) + glob.glob(os.path.join(avd, "cache.img*")) + \
             glob.glob(os.path.join(avd, "snapshots")) + glob.glob(os.path.join(avd, "*.qcow2"))
         size = sum(du_bytes(p) for p in data)
@@ -552,6 +554,12 @@ def to_trash(path):
     os.rename(path, target)
 
 
+def is_covered(path):
+    """Путь уже есть в другом пункте сам или внутри его папки (записи Instruments в Загрузках)."""
+    real = os.path.realpath(path)
+    return real in covered or any(dt.under(real, c) for c in covered)
+
+
 def scan_downloads():
     installers, other = [], []
     for base in (os.path.join(HOME, "Downloads"), os.path.join(HOME, "Desktop")):
@@ -561,7 +569,7 @@ def scan_downloads():
             for f in files:
                 p = os.path.join(root, f)
                 try:
-                    if os.path.islink(p) or os.path.getsize(p) < FILE_MIN:
+                    if os.path.islink(p) or os.path.getsize(p) < FILE_MIN or is_covered(p):
                         continue
                     days = days_since(last_used(p))
                 except OSError:
@@ -1058,6 +1066,11 @@ def run_cleanup(chosen, skipped=0):
     done = failed = trashed = 0
     for it in chosen:
         name = label_of(it)
+        if it.paths and not any(os.path.lexists(p) for p in it.paths):
+            # Удалено раньше вместе с другим пунктом, который включал этот путь.
+            done += 1
+            print(f"  {paint('✓', '32')} {name} · уже удалено", flush=True)
+            continue
         try:
             reason = f"закрой {app_name(it)}" if app_running(it.app) else guard_reason(it, opened)
             if reason:

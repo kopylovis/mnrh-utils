@@ -265,6 +265,42 @@ class DiskTest(unittest.TestCase):
             self.assertIn("big", out.getvalue())
         self.assertTrue(calls and all(cmd[:2] == ["du", "-skx"] for cmd in calls))
 
+    def test_overlapping_items_counted_once(self):
+        old = time.time() - 90 * 86400
+        downloads = self.root / "Downloads"
+        downloads.mkdir()
+        for name in ("run.ktrace", "Run.trace/data.bin", "video.mov"):
+            path = self.write(downloads / name, b"")
+            os.truncate(path, disk.FILE_MIN)
+        with patch.object(disk, "last_used", return_value=old), patch.object(disk, "TRACE_SPOTS", [(str(downloads), 2)]):
+            disk.add(disk.REVIEW, "traces", disk.find_traces())
+            disk.scan_downloads()
+        files = [it.paths for it in disk.items if it.group]
+        self.assertEqual(files, [[str(downloads / "video.mov")]])
+
+        avds = self.root / ".android/avd"
+        for name in ("Idle", "Fresh"):
+            self.write(avds / f"{name}.avd/userdata-qemu.img")
+            self.write(avds / f"{name}.avd/config.ini", b"image.sysdir.1=system-images/android-36/google_apis/arm64-v8a/\n")
+            self.write(avds / f"{name}.ini", f"path={avds / name}.avd\n".encode())
+        for path in [*(avds / "Idle.avd").iterdir(), avds / "Idle.avd"]:
+            os.utime(path, (old, old))
+        disk.items.clear()
+        with patch.object(disk, "du_bytes", return_value=disk.BIG), patch.object(disk, "android_sdk", return_value=None):
+            disk.scan_avds()
+        self.assertEqual(sorted(it.label.split(",")[0].split(":")[0] for it in disk.items), ["Idle", "эмулятор Fresh"])
+
+        folder = self.write("cache/inner/file").parent.parent
+        items = [disk.Item(disk.SAFE, "whole", [str(folder)], size=2000),
+                 disk.Item(disk.REVIEW, "inner", [str(folder / "inner")], size=1000, group="downloads",
+                           action=lambda: disk.to_trash(str(folder / "inner")))]
+        disk.TO_TRASH.add("downloads")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(disk.run_cleanup(items), 0)
+        self.assertIn("уже удалено", out.getvalue())
+        self.assertNotIn("В Корзине", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
