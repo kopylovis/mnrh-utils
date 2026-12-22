@@ -149,10 +149,8 @@ def on():
 
     had_binary = os.path.exists(BIN)
     write_helper_config(mouse, trackpad, step)
-    if agent.source_hash() != (open(agent.stamp).read().strip() if os.path.exists(agent.stamp) else ""):
-        stop_agent()
     old_label = agent.label
-    rebuilt = build()
+    rebuilt = build(before_install=stop_agent)
     if rebuilt and had_binary:
         subprocess.run(["tccutil", "reset", "Accessibility", old_label], capture_output=True)
     if quit_scroll_reverser():
@@ -197,6 +195,13 @@ def remove():
 def restart():
     if not agent.installed():
         sys.exit("mnrh scroll не включён: mnrh scroll on")
+    if agent.needs_approval():
+        if not agent.approve_login_item():
+            sys.exit(1)
+        if start_agent() is not True:
+            sys.exit(f"{BAD} Помощник не запустился. Лог · {LOG.replace(HOME, '~', 1)}")
+        print(f"{OK} Помощник запущен.")
+        return
     s = agent.restart()
     if not s:
         sys.exit(f"{BAD} Перезапуск не подтверждён. Лог · {LOG.replace(HOME, '~', 1)}")
@@ -213,7 +218,7 @@ def test():
     start = os.path.getsize(LOG) if os.path.exists(LOG) else 0
     os.kill(s["pid"], signal.SIGUSR1)
     print("Покрути мышью и трекпадом, 20 секунд...\n")
-    shown, end = start, time.time() + 21
+    shown, end, partial = start, time.time() + 21, b""
     while time.time() < end:
         time.sleep(0.5)
         try:
@@ -223,8 +228,10 @@ def test():
         except OSError:
             continue
         shown += len(chunk)
+        # Недописанную строку оставляем до следующего чтения, иначе она выйдет двумя кусками.
+        *lines, partial = (partial + chunk).split(b"\n")
         seen = set()
-        for line in chunk.decode("utf-8", "replace").splitlines():
+        for line in (raw.decode("utf-8", "replace") for raw in lines if raw):
             text = line.split(" ", 1)[-1]
             if text.startswith("scroll ") and text not in seen:
                 seen.add(text)
@@ -241,7 +248,10 @@ def status():
         return
     conf = read_config()
     s = state()
-    if not s:
+    if not s and agent.needs_approval():
+        print(f"{WARN} mnrh scroll ждёт разрешения: {settings_path('settings', 'general', 'login')} → «mnrh Scroll»"
+              + paint("   -> mnrh scroll on", "2"))
+    elif not s:
         print(f"{BAD} mnrh scroll включён, но помощник не работает." + paint("   -> mnrh scroll restart", "2"))
         print(f"  лог: {LOG.replace(HOME, '~', 1)}")
     else:

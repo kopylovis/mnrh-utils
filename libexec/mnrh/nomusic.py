@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import HOME, OK, WARN, BAD, has_flag, paint, process_commands, run, tilde
+from mnrhlib import HOME, OK, WARN, BAD, has_flag, paint, process_commands, run, settings_path, tilde
 from swiftagent import SwiftAgent
 
 args = sys.argv[1:]
@@ -129,9 +129,7 @@ def on():
             conf["replacement"] = path
     mode = "always" if "--always" in args else "auto" if "--auto" in args else conf.get("mode", "auto")
     write_conf(replacement=conf["replacement"], paused_until=0, mode=mode)
-    if agent.source_hash() != (open(agent.stamp).read().strip() if os.path.exists(agent.stamp) else ""):
-        agent.stop()
-    agent.build()
+    agent.build(before_install=agent.stop)
     had_original = quit_original()
     started = agent.start()
     if started == "requiresApproval":
@@ -200,6 +198,10 @@ def status():
             print(f"Сейчас Music не пускает {ORIGINAL}.")
         return
     s = agent.state()
+    if not s and agent.needs_approval():
+        print(f"{WARN} mnrh nomusic ждёт разрешения: {settings_path('settings', 'general', 'login')} → «mnrh NoMusic»"
+              + paint("   -> mnrh nomusic on", "2"))
+        return
     if not s:
         print(f"{BAD} mnrh nomusic включён, но помощник не работает." + paint("   -> mnrh nomusic on", "2"))
         print(f"  лог: {tilde(agent.log)}")
