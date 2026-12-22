@@ -249,6 +249,22 @@ class DiskTest(unittest.TestCase):
         self.assertEqual([it.label for it in disk.items], ["символы старых версий iOS для отладки на устройстве"])
         self.assertEqual(len(disk.items[0].paths), 3)
 
+    def test_top_folder_named_like_number(self):
+        self.write("2024/big", os.urandom(3 * 1048576))
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.root)
+        calls = []
+        real = disk.run
+        for argv in (["top", "2024"], ["top", "-n", "3", "2024"]):
+            out = io.StringIO()
+            with patch.object(disk, "args", argv), redirect_stdout(out), \
+                    patch.object(disk, "run", side_effect=lambda cmd, *a, **k: calls.append(cmd) or real(cmd, *a, **k)):
+                disk.disk_top()
+            self.assertIn("/2024, считаю", out.getvalue())
+            self.assertIn("big", out.getvalue())
+        self.assertTrue(calls and all(cmd[:2] == ["du", "-skx"] for cmd in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

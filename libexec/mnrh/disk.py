@@ -736,9 +736,15 @@ def size_col(n):
     return paint(f"{human(n):>9}", "36")
 
 
-def sizes_of(paths):
+def du_local(path):
+    """Размер без других томов внутри: образы симуляторов в /Library/Developer/CoreSimulator/Volumes, DeviceFS."""
+    m = re.match(r"(\d+)", run(["du", "-skx", "--", path], timeout=300))
+    return int(m.group(1)) * 1024 if m else 0
+
+
+def sizes_of(paths, size=du_bytes):
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(zip(paths, pool.map(du_bytes, paths)))
+        return dict(zip(paths, pool.map(size, paths)))
 
 
 def children(path):
@@ -809,14 +815,14 @@ def disk_audit():
 
 
 def disk_top():
-    rest = [a for a in args[1:] if not a.startswith("-") and not a.isdigit()]
+    rest = [a for i, a in enumerate(args[1:], 1) if not a.startswith("-") and args[i - 1] != "-n"]
     limit = top_limit()
     if rest:
         path = os.path.abspath(os.path.expanduser(rest[0]))
         if not os.path.isdir(path):
             sys.exit(f"mnrh disk top: нет такой папки {rest[0]}")
         print(paint(f"{tilde(path)}, считаю размеры…", "2"))
-        found = sizes_of(children(path))
+        found = sizes_of(children(path), du_local)
         top_lines(found, limit)
         print(paint(f"  {human(sum(found.values())):>9}  всего", "1"))
         print(paint("Глубже: mnrh disk top <папка>. Что из этого можно почистить: mnrh disk", "2"))
@@ -835,7 +841,8 @@ def disk_top():
              ("/private/var/folders", "временные файлы /private/var/folders"),
              ("/private/var/vm", "swap и образ сна /private/var/vm"), ("/Users/Shared", "/Users/Shared")]
     whole = [(p, label) for p, label in whole if os.path.isdir(p)]
-    found = sizes_of([c for kids in split.values() for c in kids] + [p for p, _ in whole])
+    # -x: смонтированные внутри тома не входят в этот диск, иначе /Library раздувают runtime симуляторов.
+    found = sizes_of([c for kids in split.values() for c in kids] + [p for p, _ in whole], du_local)
     part = {d: {c: found[c] for c in kids} for d, kids in split.items()}
     part[HOME][lib] = sum(part[lib].values())
     big = {d: sum(v.values()) for d, v in part.items() if d != lib}
