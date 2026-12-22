@@ -178,6 +178,33 @@ def check_launchd():
         item("ok", f"служб: {total}, у всех программа на месте")
 
 
+def sip_state(text):
+    """(уровень, текст) по выводу csrutil status. Custom Configuration и выключенные части SIP — предупреждение."""
+    state = re.search(r"System Integrity Protection status: ([^\n]*)", text)
+    if not state:
+        return None
+    off = [k.strip() for k, v in re.findall(r"^\s+([^:\n]+):\s*(\w+)", text, re.M)
+           if v == "disabled" and k.strip() != "Apple Internal"]
+    value = state.group(1).strip()
+    if value == "enabled." and not off:
+        return "ok", "SIP включён"
+    if value.startswith("disabled"):
+        return "bad", "SIP выключен"
+    return "warn", "SIP включён не полностью" + (f", выключено: {', '.join(off)}" if off else f" ({value.rstrip('.')})")
+
+
+def open_ports(text):
+    """Порты, которые слушают не только на 127.0.0.1 и ::1, из netstat -anp tcp (строки дополнены пробелами)."""
+    ports = set()
+    for line in text.splitlines():
+        cols = line.split()
+        if len(cols) > 3 and cols[-1] == "LISTEN":
+            addr, _, port = cols[3].rpartition(".")
+            if not (addr.startswith("127.") or addr == "::1"):
+                ports.add(port)
+    return ports
+
+
 def check_security():
     section("Безопасность")
     fw = run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"])
@@ -190,11 +217,9 @@ def check_security():
         item("warn", "FileVault выключен, диск не зашифрован", settings_path("settings", "privacy"))
     elif "On" in fv:
         item("ok", "FileVault включён")
-    sip = run(["csrutil", "status"])
-    if "enabled" in sip:
-        item("ok", "SIP включён")
-    elif sip:
-        item("bad", "SIP выключен")
+    sip = sip_state(run(["csrutil", "status"]))
+    if sip:
+        item(*sip, "csrutil enable в Recovery" if sip[0] != "ok" else None)
     tm = run(["tmutil", "destinationinfo"])
     if "No destinations" in tm or not tm.strip():
         item("warn", "Time Machine не настроен, бэкапов нет")
@@ -206,8 +231,7 @@ def check_security():
         item("ok", "Gatekeeper включён")
     else:
         item("bad", "Gatekeeper выключен: запускается любая неподписанная программа", "sudo spctl --master-enable")
-    listening = {l.rsplit(".", 1)[-1] for l in (line.split()[3] for line in run(["netstat", "-anp", "tcp"]).splitlines()
-                                                 if line.endswith("LISTEN") and len(line.split()) > 3)}
+    listening = open_ports(run(["netstat", "-anp", "tcp"]))
     shared = [name for port, name in (("22", "удалённый вход по SSH"), ("5900", "общий экран"),
                                       ("3283", "удалённое управление"), ("445", "общие файлы (SMB)"),
                                       ("548", "общие файлы (AFP)")) if port in listening]
