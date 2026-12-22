@@ -8,7 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import checked, BAD, HOME, OK, WARN, has_flag, paint, run, settings_path, tilde
+from mnrhlib import checked, result, BAD, HOME, OK, WARN, has_flag, paint, run, settings_path, tilde
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "off")):
@@ -81,14 +81,25 @@ def running_labels():
     return pids
 
 
+# По строке на пункт, имя и путь через табуляцию: в именах и путях бывает «, », и список {name, path} разъезжается.
+LOGIN_ITEMS = ['set out to ""', 'tell application "System Events"', "repeat with i in every login item",
+               "set out to out & (name of i as text) & tab & (path of i as text) & linefeed", "end repeat",
+               "end tell", "return out"]
+
+
 def login_items(strict=False):
-    out = (checked if strict else run)(["osascript", "-e", 'tell application "System Events" to get {name, path} of every login item'],
-              timeout=15).strip()
-    if not out:
-        return []
-    parts = [p.strip() for p in out.split(", ")]
-    half = len(parts) // 2
-    return list(zip(parts[:half], parts[half:]))
+    script = [a for line in LOGIN_ITEMS for a in ("-e", line)]
+    out = (checked if strict else run)(["osascript", *script], timeout=15)
+    items = []
+    for line in out.splitlines():
+        name, sep, path = line.partition("\t")
+        if sep:
+            items.append((name.strip(), path.strip()))
+    return items
+
+
+def loaded(domain, label):
+    return result(["launchctl", "print", f"{domain}/{label}"]).returncode == 0
 
 
 def status():
@@ -144,7 +155,12 @@ def off():
     if not target:
         sys.exit("mnrh login off <имя или label>")
     low = target.lower()
-    for name, _ in login_items(strict=True):
+    try:
+        items, items_error = login_items(strict=True), None
+    except OSError as err:
+        # System Events недоступен: службы launchd всё равно можно выключить, пункты входа — нет.
+        items, items_error = [], err
+    for name, _ in items:
         if name.lower() == low:
             checked(["osascript", "-e", 'on run argv', "-e",
                      'tell application "System Events" to delete login item (item 1 of argv)', "-e", "end run", name])
@@ -162,7 +178,10 @@ def off():
                 print(f"{WARN} {label} — служба для всей системы, нужен sudo. Выполни в Терминале:")
                 print(f"  sudo launchctl bootout {domain}/{label}; sudo mv '{path}' ~/.Trash/")
                 return
-            checked(["launchctl", "bootout", f"{domain}/{label}"])
+            # Не загруженную службу (Disabled, launchctl disable) выгружать не нужно: bootout на ней падает.
+            for where in [domain] + ([f"user/{UID}"] if domain.startswith("gui/") else []):
+                if loaded(where, label):
+                    checked(["launchctl", "bootout", f"{where}/{label}"])
             if any(line.split()[-1:] == [label] for line in checked(["launchctl", "list"]).splitlines()):
                 sys.exit("Служба осталась загруженной.")
             dest = os.path.join(HOME, ".Trash", os.path.basename(path))
@@ -171,10 +190,13 @@ def off():
             shutil.move(path, dest)
             print(f"{OK} {label} остановлен и убран из автозапуска (файл в Корзине).")
             return
+    if items_error:
+        sys.exit(f"Не нашёл «{target}» среди служб, а объекты входа прочитать не удалось · {items_error}")
     sys.exit(f"Не нашёл «{target}» ни среди объектов входа, ни среди служб: mnrh login status")
 
 
-try:
-    off() if args[:1] == ["off"] else status()
-except OSError as err:
-    sys.exit(f"Сбой управления автозапуском · {err}")
+if __name__ == "__main__":
+    try:
+        off() if args[:1] == ["off"] else status()
+    except OSError as err:
+        sys.exit(f"Сбой управления автозапуском · {err}")
