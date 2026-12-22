@@ -125,22 +125,28 @@ def action_info(name, desc, action):
 MNRH = os.path.join(menu_lib.ROOT, "bin", "mnrh")
 
 
+def exit_code(code):
+    """Код выхода меню после команды. 3 занят: по нему bin/mnrh понимает, что подменю нет, и запустил бы
+    команду второй раз."""
+    return 1 if code == 3 else code
+
+
 def run_here(screen, name, rest):
-    """Команду в рамке на этом же экране. Ответ: остаться ли в меню. При выходе по q вывод остается в
-    обычном терминале."""
+    """Команду в рамке на этом же экране. Ответ: None, если остаться в меню, иначе код выхода. При выходе
+    по q вывод остается в обычном терминале, а код выхода берется у команды."""
     title = " ".join(["mnrh", name] + [shlex.quote(a) for a in rest])
     code, out = run_framed(screen, [MNRH, name] + rest, title, env=dict(os.environ, MNRH_NO_MENU="1"))
     if code == 130:
-        return False
+        return 130
     if show_output(screen, out, title, code):
-        return True
+        return None
     screen.close()
     with open("/dev/tty", "w") as tty:
         tty.write(f"\x1b[2m$ {title}\x1b[0m\n")
         text = out.plain()
         if text:
             tty.write(text + "\n")
-    return False
+    return exit_code(code)
 
 
 def pick_action(screen, name, desc, actions, back, at=0):
@@ -188,10 +194,13 @@ def menu(items):
                 rest = None if got is None else got[1]
             if rest is None:
                 continue
-            if not run_here(screen, name, rest):
-                return None
-    except (Quit, KeyboardInterrupt, EOFError):
-        return None
+            code = run_here(screen, name, rest)
+            if code is not None:
+                return code
+    except (Quit, KeyboardInterrupt):
+        return 130
+    except EOFError:
+        return 0
     finally:
         screen.close()
 
@@ -203,9 +212,8 @@ def main():
     items = load(registry, arg)
     if mode == "help":
         show_help(items, sys.argv[4], sys.argv[5:6] == ["all"])
-    else:
-        menu(items)
-    return 0
+        return 0
+    return menu(items) or 0
 
 
 def actions(registry, name):
@@ -221,9 +229,12 @@ def actions(registry, name):
             if got is None:
                 return 0
             at = got[0]
-            if not run_here(screen, name, got[1]):
-                return 0
-    except (Quit, KeyboardInterrupt, EOFError):
+            code = run_here(screen, name, got[1])
+            if code is not None:
+                return code
+    except (Quit, KeyboardInterrupt):
+        return 130
+    except EOFError:
         return 0
     finally:
         screen.close()
