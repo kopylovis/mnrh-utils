@@ -1,3 +1,4 @@
+import base64
 import glob
 import os
 import plistlib
@@ -6,6 +7,7 @@ import secrets
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,6 +61,54 @@ def sh(cmd, env=None, inp=None, timeout=60):
 def fingerprint(path):
     out = run(["ssh-keygen", "-lf", path]).split()
     return out[1] if len(out) > 1 else ""
+
+
+def in_agent(pub):
+    # Пустой отпечаток (ssh-keygen не прочитал ключ) не должен совпадать с чем угодно.
+    fp = fingerprint(pub)
+    return bool(fp) and fp in run(["ssh-add", "-l"])
+
+
+def public_from_private(key):
+    """Строка открытого ключа из закрытого. Зашифрованный ключ OpenSSH хранит открытую часть без шифра."""
+    code, out = sh(["ssh-keygen", "-y", "-P", "", "-f", key])
+    if code == 0 and out.startswith(("ssh-", "ecdsa-", "sk-")):
+        return out.splitlines()[0].strip()
+    try:
+        with open(key) as f:
+            text = f.read()
+        body = text.split("-----BEGIN OPENSSH PRIVATE KEY-----")[1].split("-----END OPENSSH PRIVATE KEY-----")[0]
+        blob = base64.b64decode("".join(body.split()))
+        magic = b"openssh-key-v1\0"
+        if not blob.startswith(magic):
+            return None
+        pos = len(magic)
+
+        def chunk():
+            nonlocal pos
+            size = struct.unpack(">I", blob[pos:pos + 4])[0]
+            pos += 4 + size
+            return blob[pos - size:pos]
+
+        chunk(), chunk(), chunk()  # шифр, kdf, параметры kdf
+        pos += 4  # число ключей
+        public = chunk()
+        kind = public[4:4 + struct.unpack(">I", public[:4])[0]].decode()
+        return f"{kind} {base64.b64encode(public).decode()}"
+    except (OSError, IndexError, ValueError, struct.error, UnicodeDecodeError):
+        return None
+
+
+def ensure_pub(key, pub):
+    """Закрытый ключ есть, а .pub пропал: восстанавливаем, иначе дальше не сверить и не загрузить ключ."""
+    if os.path.exists(pub):
+        return
+    line = public_from_private(key)
+    if not line:
+        sys.exit(f"Нет {tilde(pub)}, и из {tilde(key)} его не восстановить. Удали ключ или верни .pub и повтори.")
+    with open(pub, "w") as f:
+        f.write(line + "\n")
+    print(f"{OK} Восстановлен открытый ключ {tilde(pub)}")
 
 
 def identity(host, provider="github"):
@@ -142,6 +192,14 @@ def gh_env(login):
     return env
 
 
+def drop_passphrase(key, passphrase):
+    """Снять случайный пароль и загрузить ключ без него: пароль жил только в памяти, без Связки ключ — кирпич."""
+    code, out = sh(["ssh-keygen", "-p", "-q", "-P", passphrase, "-N", "", "-f", key])
+    if code != 0 and encrypted(key):
+        sys.exit(f"{BAD} Не удалось снять пароль с {tilde(key)}: {out}. Удали ключ и повтори mnrh ssh {args[0]}.")
+    sh(["ssh-add", key])
+
+
 def add_to_keychain(key, passphrase):
     if passphrase is None:
         # Пароль задавал человек: спросить его может только терминал.
@@ -156,17 +214,18 @@ def add_to_keychain(key, passphrase):
         env = dict(os.environ, SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", MNRH_SSH_PASS=passphrase,
                    DISPLAY=os.environ.get("DISPLAY", ":0"))
         code, out = sh(["ssh-add", "--apple-use-keychain", key], env=env, inp="")
-        if code != 0:
-            sys.exit(f"Не удалось добавить ключ в Связку: {out}")
+    if code != 0:
+        drop_passphrase(key, passphrase)
+        print(f"{WARN} Не удалось добавить ключ в Связку ({out}), ключ оставлен без пароля.")
+        return
     # Случайный пароль живёт только в Связке. Проверяем, что он там правда есть: выгружаем
     # ключ из агента и просим macOS загрузить его обратно. Если не вышло — снимаем пароль,
     # иначе ключ станет кирпичом.
     sh(["ssh-add", "-d", key + ".pub"])
     sh(["ssh-add", "--apple-load-keychain", "-q"])
-    if fingerprint(key + ".pub") in run(["ssh-add", "-l"]):
+    if in_agent(key + ".pub"):
         return
-    sh(["ssh-keygen", "-p", "-q", "-P", passphrase, "-N", "", "-f", key])
-    sh(["ssh-add", key])
+    drop_passphrase(key, passphrase)
     print(f"{WARN} Связка ключей не приняла пароль (так бывает не из Терминала), ключ оставлен без пароля.")
 
 
@@ -301,7 +360,8 @@ def add_allowed_signer(pub):
         existing = ""
     if line not in existing:
         with open(ALLOWED, "a") as f:
-            f.write(line)
+            # Без перевода строки в конце файла новая запись приклеилась бы к последней.
+            f.write(("\n" if existing and not existing.endswith("\n") else "") + line)
 
 
 def old_gits():
@@ -550,12 +610,17 @@ def setup():
     step(1)
     if os.path.exists(key):
         print(f"{OK} Ключ уже есть: {tilde(key)}")
+        ensure_pub(key, pub)
         passphrase = ""
         if not encrypted(key) and not has_flag(args, "--ask-passphrase"):
             # Прошлый раз Связка не приняла пароль (например, запуск был не из терминала). Пробуем снова.
-            passphrase = secrets.token_urlsafe(32)
-            sh(["ssh-add", "-d", pub])
-            sh(["ssh-keygen", "-p", "-q", "-P", "", "-N", passphrase, "-f", key])
+            fresh = secrets.token_urlsafe(32)
+            if sh(["ssh-keygen", "-p", "-q", "-P", "", "-N", fresh, "-f", key])[0] == 0:
+                passphrase = fresh
+                sh(["ssh-add", "-d", pub])
+            elif encrypted(key):
+                # ssh-keygen упал, но файл уже перезаписан: вернуть как было.
+                drop_passphrase(key, fresh)
     else:
         os.makedirs(SSH, mode=0o700, exist_ok=True)
         comment = f"{login}@{args[0]} {machine} mnrh {time.strftime('%Y-%m-%d')}"
@@ -572,13 +637,18 @@ def setup():
         print(f"{OK} Выпущен ключ ed25519: {tilde(key)}")
 
     step(2)
-    if fingerprint(pub) not in run(["ssh-add", "-l"]):
+    if passphrase:
+        # Случайный пароль только что поставлен: он должен попасть в Связку, иначе add_to_keychain его снимет.
+        add_to_keychain(key, passphrase)
+    elif not in_agent(pub):
         if passphrase == "":
             # Ключ был раньше: пароль уже в Связке, просто подгружаем.
             sh(["ssh-add", "--apple-load-keychain", "-q"])
+            if not in_agent(pub) and not encrypted(key):
+                sh(["ssh-add", key])
         else:
             add_to_keychain(key, passphrase)
-    if fingerprint(pub) not in run(["ssh-add", "-l"]):
+    if not in_agent(pub):
         print(f"{WARN} Ключ не загрузился в агент: ssh-add --apple-use-keychain {tilde(key)}")
     elif encrypted(key):
         print(f"{OK} Ключ в агенте, пароль в Связке ключей")
@@ -629,4 +699,5 @@ def setup():
         print(f"Клонировать этим аккаунтом: git clone git@{host}:<владелец>/<репо>.git")
 
 
-setup() if P else status()
+if __name__ == "__main__":
+    setup() if P else status()
