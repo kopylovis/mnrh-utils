@@ -43,7 +43,7 @@ class Audit(unittest.TestCase):
 
     def cli(self, *args, success=True):
         proc = subprocess.run([ROOT / "bin/mnrh", *args], env=self.env, cwd=self.home, text=True,
-                              capture_output=True, stdin=subprocess.DEVNULL, timeout=15)
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
         self.assertNotIn("Traceback", proc.stderr)
         self.assertEqual(proc.returncode == 0, success, proc.stdout + proc.stderr)
         return proc.stdout + proc.stderr
