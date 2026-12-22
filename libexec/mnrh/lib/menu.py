@@ -152,8 +152,14 @@ class Menu:
         rows, cols = self.size()
         view = self.view()
         title = self.title if not self.title or "\x1b[" in self.title else f"\x1b[{TITLE}m{self.title}\x1b[0m"
-        lines = [title] if self.title else []
-        room = max(3, rows - len(lines) - 3)
+        # заголовок шире окна перенесся бы, и clear() стер бы на строку меньше
+        lines = [cut(title, cols - 1)] if self.title else []
+        # снизу пустая строка и подсказка; если список не влезает, еще «↑ ещё» и «↓ ещё». Строк кадра не больше
+        # rows, иначе терминал прокручивается при каждой перерисовке
+        room = rows - len(lines) - 2
+        if len(view) > room:
+            room -= 2
+        room = max(3, room)
         if self.sel in view:
             pos = view.index(self.sel)
             if pos < self.top:
@@ -173,7 +179,7 @@ class Menu:
             box = "" if self.marks is None else ("◉ " if on else "○ ")
             body = self.items[i][1]
             if i == self.sel:
-                plain = ANSI.sub("", body)[: max(0, cols - 3 - len(num) - len(box))]
+                plain = cut(ANSI.sub("", body), max(0, cols - 3 - len(num) - len(box)))
                 mark = f"\x1b[1;32m{box}\x1b[0;1;36m" if on else box
                 lines.append(f"\x1b[1;36m❯ {num}{mark}{plain}\x1b[0m")
             elif on:
@@ -197,7 +203,7 @@ class Menu:
             hint = tr(f"поиск: {self.query}▏ · Backspace стереть · Esc сбросить",
                       f"search: {self.query}▏ · Backspace to erase · Esc to clear")
         lines.append("")
-        lines.append(f"\x1b[2m{hint[: cols - 1]}\x1b[0m")
+        lines.append(f"\x1b[2m{cut(hint, cols - 1)}\x1b[0m")
         self.clear()
         self.write("\r\n".join(lines))
         self.drawn = len(lines)
@@ -815,8 +821,9 @@ def draw_output(screen, out, title, running, code=0, back=0):
     text = "\x1b[H" + "\x1b[K\r\n".join(frame) + "\x1b[K\x1b[J"
     if running:
         # курсор на последней строке вывода: там программа спросит и там будет эхо ввода
+        # строка вывода начинается с 5-й колонки: два пробела отступа, «│» и пробел перед текстом
         row = 3 + max(0, len(shown) - 1)
-        col = 4 + min(w - 3, width(shown[-1]) if shown else 0)
+        col = 5 + min(w - 4, width(shown[-1]) if shown else 0)
         text += f"\x1b[{row};{col}H" + SHOW
     write_all(screen.fd, with_icons(text))
 
@@ -841,7 +848,7 @@ def show_output(screen, out, title, code):
                 back = min(back + 1, max(0, total - page))
             elif key in DOWN:
                 back = max(0, back - 1)
-            elif key in ("\x1b[5~", " b"):
+            elif key in ("\x1b[5~", "b", "B", "и", "И"):
                 back = min(back + page, max(0, total - page))
             elif key in ("\x1b[6~", " "):
                 back = max(0, back - page)
