@@ -1,10 +1,14 @@
+import collections
 import os
 import re
 import signal
+import subprocess
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import OK, WARN, has_flag, paint, run
+from mnrhlib import OK, WARN, has_flag, paint, parse_env, run
 
 args = sys.argv[1:]
 if has_flag(args, "-h", "--help") or (args and args[0] not in ("status", "fix", "-a", "--all")):
@@ -34,6 +38,35 @@ def ps(pid):
         return None
     ppid, etime, command = out.split(None, 2)
     return {"ppid": int(ppid), "etime": etime, "command": command}
+
+
+PS_WORKS = []
+
+
+def ps_works():
+    """Без ps (песочница, нет прав) любой процесс выглядит закрытым, и живые caffeinate сошли бы за зависшие."""
+    if not PS_WORKS:
+        PS_WORKS.append(bool(run(["ps", "-p", str(os.getpid()), "-o", "pid="]).strip()))
+    return PS_WORKS[0]
+
+
+def timed(command):
+    """Задан ли caffeinate срок -t: отдельно (-t 60), слитно (-t60) или в группе флагов (-dimt 60)."""
+    parts = command.split()[1:]
+    i = 0
+    while i < len(parts):
+        part = parts[i]
+        if part == "--" or not part.startswith("-") or part == "-":
+            return False
+        for n, flag in enumerate(part[1:], 1):
+            if flag == "t":
+                return True
+            if flag == "w":
+                if n == len(part) - 1:
+                    i += 1
+                break
+        i += 1
+    return False
 
 
 def short(command):
@@ -70,6 +103,9 @@ def assertions():
 def explain(a):
     """(кто, пояснение, зависший ли)"""
     if a["proc"] == "caffeinate":
+        left = f", ещё {a['timeout'] // 60} мин" if a["timeout"] else ""
+        if not ps_works():
+            return "caffeinate", f"владельца не проверить: ps недоступен{left}", False
         info = ps(a["pid"]) or {}
         behalf = re.search(r"on behalf of '([^']*)' \(pid (\d+)\)", a["details"])
         if behalf:
@@ -78,10 +114,10 @@ def explain(a):
                 return "caffeinate", f"держал сон для «{behalf.group(1)}», а тот уже закрыт", True
             what = behalf.group(1)
             return "caffeinate", f"{what}: пока открыт {short(owner['command'])} (pid {behalf.group(2)})", False
-        if "-t" in info.get("command", ""):
+        if a["timeout"] is not None or re.search(r"asserting for \d+ secs", a["details"]) \
+                or timed(info.get("command", "")):
             parent = ps(info["ppid"]) if info else None
             who = short(parent["command"]) if parent else "?"
-            left = f", ещё {a['timeout'] // 60} мин" if a["timeout"] else ""
             return "caffeinate", f"на время от {who}{left}", False
         parent = ps(info["ppid"]) if info else None
         if not parent or info.get("ppid") == 1:
@@ -101,9 +137,41 @@ def explain(a):
     return a["proc"], a["name"], False
 
 
+# Колонка типа события в pmset -g log добита пробелами и кончается табуляцией; «Wake Requests» — не пробуждение.
+EVENT = re.compile(r"\S+ \S+ \S+ (Sleep|Wake|DarkWake) *\t")
+LOG_TIMEOUT = 20
+
+
+def pmset_events(limit, timeout=LOG_TIMEOUT):
+    """Последние события из pmset -g log. Журнал бывает огромным и читается минуту и дольше,
+    поэтому ждём не больше timeout. (события, прочитан ли журнал целиком)"""
+    found = collections.deque(maxlen=limit)
+    try:
+        proc = subprocess.Popen(["pmset", "-g", "log"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, errors="replace", env=parse_env())
+    except OSError:
+        return [], True
+
+    def read():
+        for line in proc.stdout:
+            if EVENT.match(line):
+                found.append(line.rstrip("\n"))
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    complete = not reader.is_alive()
+    if not complete:
+        proc.kill()
+        reader.join(1)
+    proc.wait()
+    if not reader.is_alive():
+        proc.stdout.close()
+    return list(found), complete
+
+
 def recent_events(limit=6):
-    lines = [l for l in run(["pmset", "-g", "log"], timeout=60).splitlines()
-             if re.match(r"\S+ \S+ \S+ (Sleep|Wake|DarkWake)\s", l)]
+    lines, complete = pmset_events(limit)
     out = []
     for l in lines[-limit:]:
         date, time_, _, kind, rest = l.split(None, 4)
@@ -114,7 +182,24 @@ def recent_events(limit=6):
         if kind == "Sleep" and "DarkWake" in rest:
             label = "уснул (с тёмными пробуждениями)"
         out.append(f"  {date[5:]} {time_[:5]}  {label}: {why}")
+    if not complete:
+        out.append(paint(f"  журнал pmset не дочитан за {LOG_TIMEOUT} с, "
+                         + ("события выше не самые свежие" if out else "события не показаны")
+                         + "   -> pmset -g log", "2"))
+        last = last_wake()
+        if last:
+            out.append(last)
     return out
+
+
+def last_wake():
+    """Последнее пробуждение из ядра: доступно сразу, даже когда журнал pmset не успел прочитаться."""
+    when = re.search(r"sec = (\d+)", run(["sysctl", "-n", "kern.waketime"]))
+    if not when or not int(when.group(1)):
+        return ""
+    reason = run(["sysctl", "-n", "kern.wakereason"]).strip()
+    stamp = time.strftime("%m-%d %H:%M", time.localtime(int(when.group(1))))
+    return f"  {stamp}  последнее пробуждение" + (f": {reason}" if reason else "")
 
 
 def status():
@@ -147,17 +232,26 @@ def status():
     if events:
         print(f"\n{paint('Последние засыпания и пробуждения:', '1')}")
         print("\n".join(events))
-    settings = run(["pmset", "-g"])
+    summary = idle_summary(run(["pmset", "-g"]))
+    if summary:
+        print(f"\n{summary}")
+
+
+def idle_summary(settings):
+    """0 у sleep и displaysleep значит «никогда». Пока экран включён, powerd не даёт уснуть от простоя,
+    поэтому Mac засыпает не раньше экрана, а с негаснущим экраном не засыпает вовсе."""
     m = re.search(r"^\s*sleep\s+(\d+)", settings, re.M)
     d = re.search(r"^\s*displaysleep\s+(\d+)", settings, re.M)
-    if m and d:
-        sleep_min, display_min = int(m.group(1)), int(d.group(1))
-        when = "никогда" if sleep_min == 0 else f"через {max(sleep_min, display_min)} мин"
-        print(f"\nБез блокировок экран гаснет через {display_min} мин простоя, Mac засыпает {when}.")
+    if not (m and d):
+        return ""
+    sleep_min, display_min = int(m.group(1)), int(d.group(1))
+    screen = "экран не гаснет сам" if display_min == 0 else f"экран гаснет через {display_min} мин простоя"
+    when = "никогда" if 0 in (sleep_min, display_min) else f"через {max(sleep_min, display_min)} мин"
+    return f"Без блокировок {screen}, Mac засыпает {when}."
 
 
 def fix():
-    if not run(["ps", "-p", str(os.getpid()), "-o", "pid="]).strip():
+    if not ps_works():
         sys.exit("Не удалось проверить процессы. Ничего не остановлено.")
     stale = [a["pid"] for a in assertions() if a["proc"] == "caffeinate" and explain(a)[2]]
     stale = sorted(set(stale))
@@ -177,11 +271,11 @@ def fix():
             os.kill(pid, signal.SIGTERM)
         except OSError:
             failed.append(pid)
-    import time
     time.sleep(0.3)
     if failed or any(ps(pid) for pid in stale):
         sys.exit("Не удалось подтвердить остановку всех caffeinate.")
     print(f"Сняты зависшие caffeinate · {', '.join(map(str, stale))}")
 
 
-fix() if args and args[0] == "fix" else status()
+if __name__ == "__main__":
+    fix() if args and args[0] == "fix" else status()
