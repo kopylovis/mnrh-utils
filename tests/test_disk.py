@@ -228,6 +228,27 @@ class DiskTest(unittest.TestCase):
         self.assertTrue(parts["Stale"].marked)
         self.assertTrue(all(it.app == "Xcode" for it in parts.values()))
 
+    def test_device_support_keeps_newest_os_for_every_model(self):
+        base = self.root / "Library/Developer/Xcode/iOS DeviceSupport"
+        watch = self.root / "Library/Developer/Xcode/watchOS DeviceSupport"
+        old = time.time() - 30 * 86400
+        names = {"iPhone18,1 26.6.2 (23G90)": False, "iPhone9,1 26.6.2 (23G90)": False, "iPad8,1 26.6 (23G80)": True,
+                 "iPhone18,1 18.7 (22H20)": True, "17.0 (21A329) arm64e": True, "Recent 18.0 (22A1)": False,
+                 "unknown": False}
+        for name in names:
+            folder = base / name
+            folder.mkdir(parents=True)
+            if not name.startswith("Recent"):
+                os.utime(folder, (old, old))
+        (watch / "Watch7,1 11.0 (22R1)").mkdir(parents=True)
+        self.assertEqual({Path(p).name for p in disk.stale_device_support(list(map(str, base.iterdir())))},
+                         {name for name, stale in names.items() if stale})
+        self.assertEqual(disk.os_version("iPhone18,1 26.0 (23A1)"), disk.os_version("26 (23A2)"))
+        with patch.object(disk, "scan_sim_data", side_effect=OSError("нет simctl")), redirect_stdout(io.StringIO()):
+            disk.scan_simulators()
+        self.assertEqual([it.label for it in disk.items], ["символы старых версий iOS для отладки на устройстве"])
+        self.assertEqual(len(disk.items[0].paths), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

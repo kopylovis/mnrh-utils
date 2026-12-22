@@ -697,11 +697,39 @@ def scan_simulators():
         scan_devices(scan_sim_data())
     except OSError as err:
         print(f"Не удалось проверить симуляторы · {err}")
-    ds = glob.glob(f"{L}/Developer/Xcode/iOS DeviceSupport/*")
-    if len(ds) > 1:
-        keep = newest_keep(ds)
-        add(REVIEW, "символы старых версий iOS для отладки на устройстве", [p for p in ds if p not in keep],
+    for base in sorted(glob.glob(f"{L}/Developer/Xcode/* DeviceSupport")):
+        platform = os.path.basename(base)[:-len(" DeviceSupport")]
+        add(REVIEW, f"символы старых версий {platform} для отладки на устройстве",
+            stale_device_support(glob.glob(os.path.join(glob.escape(base), "*"))),
             hint="скачаются снова при подключении устройства с этой версией")
+
+
+def os_version(name):
+    """Версия системы из имени папки DeviceSupport: «iPhone18,1 26.6.2 (23G90)» и «17.0 (21A329) arm64e»."""
+    m = re.search(r"(?:^|\s)(\d+(?:\.\d+)*)\s+\(", name)
+    if not m:
+        return None
+    key = [int(n) for n in m.group(1).split(".")]
+    while len(key) > 1 and key[-1] == 0:
+        key.pop()
+    return tuple(key)
+
+
+def stale_device_support(paths, recent_days=7):
+    """Папки версий старше самой новой, любой модели. Новейшая версия, нераспознанные и свежие остаются."""
+    versions = {p: os_version(os.path.basename(p)) for p in paths if os.path.isdir(p)}
+    known = [v for v in versions.values() if v]
+    if not known:
+        return []
+    newest, cutoff = max(known), time.time() - recent_days * 86400
+    stale = []
+    for p, v in sorted(versions.items()):
+        try:
+            if v and v < newest and os.path.getmtime(p) <= cutoff:
+                stale.append(p)
+        except OSError:
+            pass
+    return stale
 
 
 def size_col(n):
