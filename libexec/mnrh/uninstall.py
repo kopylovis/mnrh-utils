@@ -35,7 +35,27 @@ def find_app(query):
         for c in candidates:
             print(f"  {os.path.basename(c)[:-4]}")
         sys.exit(2)
-    return candidates[0] if candidates else None
+    if not candidates:
+        return None
+    app = candidates[0]
+    name = os.path.basename(app)[:-4]
+    exact = name.lower() == query.lower().removesuffix(".app") or \
+        (query.endswith(".app") and os.path.realpath(query) == os.path.realpath(app))
+    if exact or dry:
+        if not exact:
+            print(f"Приложения «{query}» нет, ближе всего: {name}")
+        return app
+    # find_apps нашёл только похожее имя: «Code» — это и Xcode. Удалять не то нельзя молча.
+    if assume_yes:
+        sys.exit(f"Приложения «{query}» нет, похоже только {name}. С -y нужно точное имя: mnrh uninstall -y \"{name}\"")
+    if not confirm(f"Приложения «{query}» нет. Имелось в виду {name} ({tilde(app)})?", False):
+        sys.exit("Отменено.")
+    return app
+
+
+def as_string(text):
+    """Строка для AppleScript: кавычки и обратные слэши в путях и идентификаторах не ломают скрипт."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def leftovers(bundle_id, target):
@@ -81,7 +101,7 @@ def to_trash(paths):
     """В Корзину через Finder, чтобы работало «Вернуть». Не вышло — переносим сами."""
     if not paths:
         return []
-    items = ", ".join(f'POSIX file "{p}"' for p in paths)
+    items = ", ".join(f"POSIX file {as_string(p)}" for p in paths)
     r = subprocess.run(["osascript", "-e", f"tell application \"Finder\" to delete {{{items}}}"],
                        capture_output=True, text=True)
     if r.returncode == 0:
@@ -128,9 +148,9 @@ def uninstall(query):
     if not confirm(f"{action}, всего {human(total)}?", assume_yes):
         print("Отменено.")
         return
-    test = f'application id "{bundle_id}" is running'
+    test = f"application id {as_string(bundle_id)} is running"
     try:
-        checked(["osascript", "-e", f'if {test} then tell application id "{bundle_id}" to quit'], timeout=15)
+        checked(["osascript", "-e", f"if {test} then tell application id {as_string(bundle_id)} to quit"], timeout=15)
         if checked(["osascript", "-e", test], timeout=10).strip() != "false":
             sys.exit("Приложение не закрылось. Данные оставлены на месте.")
         if bundle_info(app)[0] != bundle_id or not set(rest) <= set(leftovers(bundle_id, app)):
@@ -182,10 +202,11 @@ def orphans():
     print(f"{OK} В Корзине: {len(moved)}, около {human(sum(size[p] for p in moved))}")
 
 
-if has_flag(args, "--orphans"):
-    orphans()
-else:
-    query = next((a for a in args if not a.startswith("-")), None)
-    if not query or sum(not a.startswith("-") for a in args) != 1:
-        sys.exit("mnrh uninstall <Приложение>")
-    uninstall(query)
+if __name__ == "__main__":
+    if has_flag(args, "--orphans"):
+        orphans()
+    else:
+        query = next((a for a in args if not a.startswith("-")), None)
+        if not query or sum(not a.startswith("-") for a in args) != 1:
+            sys.exit("mnrh uninstall <Приложение>")
+        uninstall(query)
