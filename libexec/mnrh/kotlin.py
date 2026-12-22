@@ -7,8 +7,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
-from mnrhlib import (BAD, OK, du_bytes, has_flag, human, konan_prebuilts, konan_unused, kotlin_version_of,
-                     kotlin_versions_in_use, kotlin_versions_of, paint, projects, version_key)
+from mnrhlib import (BAD, KOTLIN_FILES, KOTLIN_PLUGIN, OK, du_bytes, has_flag, human, konan_prebuilts, konan_unused,
+                     kotlin_version_of, kotlin_versions_in_use, kotlin_versions_of, paint, project_dirs, projects,
+                     version_key)
 
 from project_update import guarded, scope
 
@@ -74,25 +75,69 @@ def clean():
     scoped_clean("kotlin", args[1:])
 
 
-def ksp_tied(proj, current):
+KSP = [
+    # libs.versions.toml и gradle.properties: ksp, ksp-version, kspVersion, google-ksp; ext.ksp_version = '…'
+    re.compile(r"""^\s*(?:ext\.)?[\w-]*ksp[\w-]*["']?\s*=\s*["']?([^"'\s]+)""", re.M | re.I),
+    # id("com.google.devtools.ksp") version "…", id 'com.google.devtools.ksp' version '…', classpath и { id = …, version = … }
+    re.compile(r"""["']com\.google\.devtools\.ksp["']\s*\)?\s*version\s*\(?\s*["']([^"']+)["']"""),
+    re.compile(r"""com\.google\.devtools\.ksp(?::symbol-processing-gradle-plugin:|["'].*?\bversion\s*=\s*")([^"'$]+)"""),
+]
+
+
+def ksp_tied(proj, target):
     """KSP1 вида 2.0.21-1.0.28 собран под одну версию Kotlin, KSP2 (2.x.y) от неё не зависит."""
-    try:
-        text = open(os.path.join(proj, "gradle", "libs.versions.toml"), encoding="utf-8").read()
-    except OSError:
-        return None
-    m = re.search(r'^\s*ksp\s*=\s*"([^"]+)"', text, re.M)
-    return m.group(1) if m and m.group(1).startswith(current + "-") else None
+    for root, files in project_dirs(proj, 2):
+        for name in files:
+            if name not in KOTLIN_FILES and not name.endswith(".versions.toml"):
+                continue
+            try:
+                with open(os.path.join(root, name), encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            found = [m.group(1) for rx in KSP for m in rx.finditer(text)]
+            for ref in re.findall(r'com\.google\.devtools\.ksp".*?version\.ref\s*=\s*"([\w.-]+)"', text):
+                found += re.findall(rf'^\s*{re.escape(ref)}\s*=\s*"([^"]+)"', text, re.M)
+            for ksp in found:
+                m = re.fullmatch(r"(\d+\.\d+\.\d+(?:-[\w.]+?)?)-1\.0\.\d+", ksp)
+                if m and m.group(1) != target:
+                    return ksp, m.group(1)
+    return None
+
+
+def kotlin_files(proj):
+    """Что правит update: один ключ в libs.versions.toml либо все корневые kts с плагинами Kotlin текущей версии."""
+    current, path, rx = kotlin_version_of(proj)
+    if rx is not KOTLIN_PLUGIN:
+        return [path]
+    found = []
+    for rel in ("build.gradle.kts", "settings.gradle.kts"):
+        try:
+            with open(os.path.join(proj, rel), encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if any(m.group(2) == current for m in rx.finditer(text)):
+            found.append(os.path.join(proj, rel))
+    return found
 
 
 def update_one(proj, target):
     current, path, rx = kotlin_version_of(proj)
-    rel = os.path.relpath(path, proj)
-    ksp = ksp_tied(proj, current)
+    ksp = ksp_tied(proj, target)
     if ksp:
-        return False, f"KSP {ksp} собран под Kotlin {current}: сначала обнови KSP (KSP2, версии 2.x, от Kotlin не зависит)"
-    saved = open(path, encoding="utf-8").read()
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(rx.sub(lambda m: m.group(1) + target + m.group(3), saved, count=1))
+        return False, f"KSP {ksp[0]} собран под Kotlin {ksp[1]}: сначала обнови KSP (KSP2, версии 2.x, от Kotlin не зависит)"
+    paths = kotlin_files(proj)
+    rel = ", ".join(os.path.relpath(p, proj) for p in paths)
+    for p in paths:
+        with open(p, encoding="utf-8") as f:
+            saved = f.read()
+        if rx is KOTLIN_PLUGIN:
+            text = rx.sub(lambda m: m.group(1) + target + m.group(3) if m.group(2) == current else m.group(0), saved)
+        else:
+            text = rx.sub(lambda m: m.group(1) + target + m.group(3), saved, count=1)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
     if not os.path.exists(os.path.join(proj, "gradlew")):
         return True, f"изменён {rel}; gradlew нет, сборку не проверял"
     started = time.time()
@@ -157,7 +202,7 @@ def update():
     done = []
     for proj, cur in behind:
         print(f"  {os.path.basename(proj)}: {cur} → {target} …", flush=True)
-        ok, msg = guarded(proj, [kotlin_version_of(proj)[1]], update_one, target)
+        ok, msg = guarded(proj, kotlin_files(proj), update_one, target)
         print(f"    {OK if ok else BAD} {msg}")
         if ok:
             done.append(os.path.basename(proj))
