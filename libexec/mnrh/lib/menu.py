@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import codecs
 import os
 import re
 import select
@@ -35,10 +36,27 @@ PENDING = []
 UNFINISHED = re.compile(rb"\x1b(\[[0-9;]*|O)?$")
 
 
+def cut_utf8(data):
+    """Сколько байт в конце data это начало символа UTF-8 без продолжения: вставка длинного русского текста
+    приходит кусками, и буква может разойтись на два чтения."""
+    for k in range(1, min(4, len(data)) + 1):
+        b = data[-k]
+        if b & 0xC0 == 0x80:
+            continue
+        need = 2 if b & 0xE0 == 0xC0 else 3 if b & 0xF0 == 0xE0 else 4 if b & 0xF8 == 0xF0 else 1
+        return k if need > k else 0
+    return 0
+
+
 def read_keys(fd):
-    """Прочитать нажатия. Стрелка (\x1bOB) может прийти в два чтения: без дочитывания меню увидело бы Esc и букву."""
+    """Прочитать нажатия. Стрелка (\x1bOB) может прийти в два чтения: без дочитывания меню увидело бы Esc и букву.
+    Так же дочитывается буква UTF-8, разрезанная на границе чтения."""
     data = os.read(fd, 64)
-    while UNFINISHED.search(data) and select.select([fd], [], [], 0.05)[0]:
+    while True:
+        # одиночный Esc ждет недолго, а остаток буквы терминал шлет всегда, его можно подождать дольше
+        wait = 0.05 if UNFINISHED.search(data) else 0.5 if cut_utf8(data) else None
+        if wait is None or not select.select([fd], [], [], wait)[0]:
+            break
         more = os.read(fd, 64)
         if not more:
             break
@@ -643,6 +661,11 @@ class Output:
         self.fresh = False  # был \r: следующий текст пишет строку заново
         self.redraw = False
         self.rest = ""
+        # байты из pty: буква на границе чтения доходит в следующем куске, а не превращается в «�»
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def feed_bytes(self, data, final=False):
+        self.feed(self.decoder.decode(data, final))
 
     def feed(self, text):
         text = self.rest + text
@@ -731,7 +754,7 @@ def run_framed(screen, argv, title, env=None):
                 data = b""
             if not data:
                 break
-            out.feed(data.decode("utf-8", "replace"))
+            out.feed_bytes(data)
             out.redraw = False
             draw_output(screen, out, title, running=True)
         elif proc.poll() is not None:
@@ -748,7 +771,8 @@ def run_framed(screen, argv, title, env=None):
             break
         if not data:
             break
-        out.feed(data.decode("utf-8", "replace"))
+        out.feed_bytes(data)
+    out.feed_bytes(b"", final=True)
     os.close(master)
     os.close(slave)
     tty.setcbreak(screen.fd)
