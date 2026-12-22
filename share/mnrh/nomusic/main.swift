@@ -67,9 +67,67 @@ func writeState() {
     }
 }
 
-func sinceUserInput() -> Double {
-    let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown, .keyUp]
-    return types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+func since(_ types: [CGEventType]) -> Double {
+    types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+}
+
+func sinceClick() -> Double { since([.leftMouseDown, .leftMouseUp, .rightMouseDown]) }
+func sinceKey() -> Double { since([.keyDown, .keyUp]) }
+func sinceUserInput() -> Double { min(sinceClick(), sinceKey()) }
+
+// Ручной запуск — это не просто «был ввод за 2 секунды»: щелчок по наушникам в Пункте управления
+// или набор текста в редакторе тоже ввод, а Music при этом открывает система.
+// Щелчок считается ручным запуском, если он не по Пункту управления, строке меню или уведомлениям
+// (Dock, Launchpad, Finder, ссылка в браузере — да). Клавиши — только если за эти 2 секунды впереди
+// был запускатор (Spotlight, Finder, Raycast, Alfred) или его панель ещё на экране; терминала в списке
+// нет, в нём весь день печатают. Окна и их владельцы видны без особых разрешений.
+let systemUI: Set<String> = ["com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.notificationcenterui",
+                             "com.apple.BluetoothUIServer"]
+let panels: Set<String> = ["com.apple.Spotlight", "com.raycast.macos", "com.runningwithcrayons.Alfred",
+                           "at.obdev.LaunchBar"]
+let launchers = panels.union(["com.apple.finder", "com.apple.dock"])
+var launcherSeen = Date.distantPast
+var frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+
+func onScreenWindows() -> [[String: Any]] {
+    CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+}
+
+func ownerID(_ window: [String: Any]) -> String {
+    NSRunningApplication(processIdentifier: window[kCGWindowOwnerPID as String] as? pid_t ?? 0)?.bundleIdentifier ?? ""
+}
+
+func clickTarget() -> (name: String, system: Bool) {
+    guard let point = CGEvent(source: nil)?.location else { return ("?", false) }
+    // Окна идут спереди назад; первое под курсором — то, по которому щёлкнули.
+    for window in onScreenWindows() {
+        var bounds = CGRect.zero
+        guard let dict = window[kCGWindowBounds as String] as? NSDictionary,
+              CGRectMakeWithDictionaryRepresentation(dict, &bounds), bounds.contains(point) else { continue }
+        let owner = window[kCGWindowOwnerName as String] as? String ?? "?"
+        let layer = window[kCGWindowLayer as String] as? Int ?? 0
+        // Строку меню со значками рисует Window Server (уровень 24), значки приложений — уровень 25.
+        return (owner, systemUI.contains(ownerID(window)) || (owner == "Window Server" && layer > 0) || layer == 25)
+    }
+    return ("?", false)
+}
+
+func launcherActive() -> Bool {
+    launchers.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+        || Date().timeIntervalSince(launcherSeen) < manualWindow
+        || onScreenWindows().contains { ($0[kCGWindowLayer as String] as? Int ?? 0) > 0 && panels.contains(ownerID($0)) }
+}
+
+// Ручной ли запуск и чем он был: для решения и для лога.
+func manualLaunch() -> (Bool, String) {
+    let click = sinceClick(), key = sinceKey()
+    if min(click, key) >= manualWindow { return (false, "") }
+    if click <= key {
+        let target = clickTarget()
+        return (!target.system, ", щелчок по \(target.name)")
+    }
+    let ok = launcherActive()
+    return (ok, ok ? ", клавиши в запускаторе" : ", клавиши не в запускаторе")
 }
 
 func openReplacement(_ conf: [String: Any]) {
@@ -93,18 +151,24 @@ func handle(_ app: NSRunningApplication?, _ when: String, sweep: Bool = false) {
     let always = (conf["mode"] as? String) == "always"
     let idle = sinceUserInput()
     let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
-    let detail = "\(when), ввод \(idle < 60 ? String(format: "%.1f с", idle) : "давно") назад, впереди \(front)"
+    let (manual, how) = sweep ? (false, "") : manualLaunch()
+    let detail = "\(when), ввод \(idle < 60 ? String(format: "%.1f с", idle) : "давно") назад\(how), впереди \(front)"
     if let until = conf["paused_until"] as? Double, until > Date().timeIntervalSince1970 {
         decided[pid] = true
         log("Music открыт (\(detail)) — пауза, не трогаю")
         return
     }
-    if sweep, !always, let launched = app.launchDate, Date().timeIntervalSince(launched) > 10 {
-        decided[pid] = true
-        log("Music уже работал (\(detail)) — не трогаю")
-        return
+    // При старте помощника и после сна Music уже открыт, и как — не узнать. Закрываем, только если он
+    // открылся только что и с тех пор (и за 2 секунды до того) пользователь ничего не нажимал.
+    if sweep && !always {
+        let age = app.launchDate.map { Date().timeIntervalSince($0) } ?? .infinity
+        if age > 10 || idle < age + manualWindow {
+            decided[pid] = true
+            log("Music уже работал (\(detail)) — не трогаю")
+            return
+        }
     }
-    if !always && !sweep && idle < manualWindow {
+    if !always && manual {
         decided[pid] = true
         allowedCount += 1
         log("Music открыт вручную (\(detail)) — оставил")
@@ -112,7 +176,22 @@ func handle(_ app: NSRunningApplication?, _ when: String, sweep: Bool = false) {
         return
     }
     decided[pid] = false
-    app.forceTerminate()
+    terminate(app, conf, detail)
+}
+
+// forceTerminate может не сработать, пока Music ещё запускается: пробуем ещё несколько раз и считаем
+// закрытым, только когда процесс правда завершился.
+func terminate(_ app: NSRunningApplication, _ conf: [String: Any], _ detail: String, attempt: Int = 0) {
+    let pid = app.processIdentifier
+    if !app.isTerminated {
+        if attempt >= 20 {
+            log("не смог закрыть Music (\(detail), pid \(pid))")
+            return
+        }
+        if !app.forceTerminate() && attempt > 0 && pid > 0 { kill(pid, SIGKILL) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { terminate(app, conf, detail, attempt: attempt + 1) }
+        return
+    }
     blockedCount += 1
     lastBlocked = Date().timeIntervalSince1970
     log("закрыл Music (\(detail), pid \(pid))")
@@ -131,6 +210,12 @@ workspace.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, 
     if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
         decided.removeValue(forKey: app.processIdentifier)
     }
+}
+workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+    let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
+    // Запускатор мог уйти с переднего плана раньше, чем пришло уведомление о запуске Music.
+    if launchers.contains(id) || launchers.contains(frontID) { launcherSeen = Date() }
+    frontID = id
 }
 workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
     NSWorkspace.shared.runningApplications.forEach { handle($0, "после сна", sweep: true) }
