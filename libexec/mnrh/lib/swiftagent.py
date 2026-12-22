@@ -84,6 +84,10 @@ class SwiftAgent:
             "StandardOutPath": self.log,
         })
 
+    def needs_approval(self):
+        """Зарегистрирован, но macOS ждёт разрешения в Объектах входа."""
+        return self.service_args is not None and self.service("--service-status") == "requiresApproval"
+
     def service(self, command):
         if not os.access(self.bin, os.X_OK) or not os.path.isdir(self.agents_dir):
             return "notRegistered"
@@ -162,8 +166,11 @@ class SwiftAgent:
         out = os.path.join(resources, "AppIcon.icns")
         return subprocess.run(["iconutil", "-c", "icns", iconset, "-o", out], capture_output=True).returncode == 0
 
-    def build(self):
-        """Собирает, если исходник поменялся. True — собран заново."""
+    def build(self, before_install=None):
+        """Собирает, если исходник поменялся. True — собран заново.
+
+        Старая копия заменяется только после удачной сборки и подписи: before_install (обычно stop)
+        вызывается прямо перед заменой, так что при ошибке swiftc или codesign рабочий помощник остаётся."""
         want = self.source_hash()
         try:
             if open(self.stamp).read().strip() == want and os.access(self.bin, os.X_OK) and \
@@ -209,30 +216,22 @@ class SwiftAgent:
                                capture_output=True, text=True)
             if r.returncode != 0:
                 sys.exit("Не удалось подписать помощника:\n" + r.stderr)
-            shutil.rmtree(self.app, ignore_errors=True)
             os.makedirs(os.path.dirname(self.app), exist_ok=True)
-            r = subprocess.run(["ditto", app, self.app], capture_output=True, text=True)
+            staged = self.app + ".new"
+            shutil.rmtree(staged, ignore_errors=True)
+            r = subprocess.run(["ditto", app, staged], capture_output=True, text=True)
             if r.returncode != 0:
+                shutil.rmtree(staged, ignore_errors=True)
                 sys.exit("Не удалось положить помощника на место:\n" + r.stderr)
+        if before_install:
+            before_install()
+        shutil.rmtree(self.app, ignore_errors=True)
+        os.rename(staged, self.app)
         lsregister = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/"
                       "Support/lsregister")
         if os.path.exists(lsregister):
             subprocess.run([lsregister, "-f", self.app], capture_output=True)
         return True
-
-    def write_plist(self, extra_args):
-        os.makedirs(os.path.dirname(self.plist), exist_ok=True)
-        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-        with open(self.plist, "wb") as f:
-            plistlib.dump({
-                "Label": self.base,
-                "ProgramArguments": [self.bin, *extra_args, "--state", self.state_file],
-                "RunAtLoad": True,
-                "KeepAlive": True,
-                "ProcessType": "Interactive",
-                "StandardErrorPath": self.log,
-                "StandardOutPath": self.log,
-            }, f)
 
     def stop(self):
         if self.service_args is not None:
@@ -247,6 +246,8 @@ class SwiftAgent:
 
     def start(self):
         """Перезапускает с текущим plist. True, если помощник поднялся и записал состояние."""
+        # Без папки ~/.cache/mnrh помощник молча не запишет состояние и будет считаться незапущенным.
+        os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
         try:
             if os.path.getsize(self.log) > 1048576:
                 os.truncate(self.log, 0)

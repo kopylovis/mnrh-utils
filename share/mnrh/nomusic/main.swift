@@ -61,7 +61,9 @@ func writeState() {
     let state: [String: Any] = ["pid": getpid(), "started": Int(started.timeIntervalSince1970),
                                 "blocked": blockedCount, "allowed": allowedCount, "last_blocked": Int(lastBlocked)]
     if let data = try? JSONSerialization.data(withJSONObject: state) {
-        try? data.write(to: URL(fileURLWithPath: stateFile), options: .atomic)
+        let url = URL(fileURLWithPath: stateFile)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
     }
 }
 
