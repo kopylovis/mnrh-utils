@@ -1,6 +1,7 @@
 import difflib
 import glob
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -286,15 +287,24 @@ def list_jdks():
     return jdks
 
 
+def jdk_major(v):
+    """Основная версия JDK: «1.8.0_292» — это 8-я, у java_home она «1.8», а не «1»."""
+    parts = v.split(".")
+    return ".".join(parts[:2]) if parts[0] == "1" and len(parts) > 1 else parts[0]
+
+
 def spare_jdks(jdks):
     """JDK, у которых есть другая той же версии, выбранная java_home: их можно убрать."""
     spare = []
+    versions = {os.path.realpath(home): v for v, _, home in jdks}
     for v, name, home in jdks:
         if not home.startswith("/Library/Java/JavaVirtualMachines/") or "JetBrains" in name:
             continue
-        major = v.split(".")[0]
+        major = jdk_major(v)
         chosen = run(["/usr/libexec/java_home", "-v", major]).strip()
-        if chosen and chosen != home and chosen.startswith("/Library/Java/"):
+        # java_home отдаёт ближайшую подходящую, а не обязательно ту же версию: проверяем, что основная совпала.
+        same = jdk_major(versions.get(os.path.realpath(chosen), "")) == major if chosen else False
+        if same and os.path.realpath(chosen) != os.path.realpath(home) and chosen.startswith("/Library/Java/"):
             spare.append((v, name, home.rsplit("/Contents/Home", 1)[0]))
     return spare
 
@@ -342,10 +352,10 @@ def check_versions():
     if jdks:
         majors = {}
         for v, _, p in jdks:
-            majors.setdefault(v.split(".")[0], []).append(p)
+            majors.setdefault(jdk_major(v), []).append(p)
         print(f"    Java: {len(jdks)}")
         for v, name, p in jdks:
-            dup = len(majors[v.split('.')[0]]) > 1 and "Gradle" not in name and "JetBrains" not in name
+            dup = len(majors[jdk_major(v)]) > 1 and "Gradle" not in name and "JetBrains" not in name
             print(f"    {WARN if dup else ' '} {v:<10} {name[:30]:<30} " + paint(tilde(p), "2"))
         if any(len(ps) > 1 for ps in majors.values()):
             print(paint("      ! — две JDK одной версии, одна лишняя", "2"))
@@ -363,7 +373,7 @@ def check_versions():
             continue
         size = sum(du_bytes(v) for v in vs)
         names = ", ".join(os.path.basename(v) for v in vs)
-        if init and init not in rc_text:
+        if init and init not in rc_text and not hooked(init.split()[0]):
             say(WARN, f"{title}: {names} ({human(size)})", f"{init.split()[0]} не подключён в оболочке — не используется")
         else:
             print(f"    {title}: {names} " + paint(f"({human(size)})", "2"))
@@ -406,23 +416,32 @@ def read_first(path):
         return []
 
 
+def specs(lines, every):
+    """Версии из файла: pyenv берёт несколько (через пробел или по строке), остальные — первую строку."""
+    out = []
+    for line in lines if every else lines[:1]:
+        out += line.split("#")[0].split()
+    return out
+
+
 def pins(kind):
     manager, _, glob_file, names, tool_name = MANAGERS[kind]
+    every = kind == "python"
     found = []
     for root in projects(include_worktrees=True) + [projects_dir(), HOME]:
         for sub in PIN_DIRS:
             base = os.path.join(root, sub)
             for n in names:
-                lines = read_first(os.path.join(base, n))
-                if lines:
-                    found.append((lines[0].split()[0], tilde(os.path.join(base, n))))
+                for spec in specs(read_first(os.path.join(base, n)), every):
+                    found.append((spec, tilde(os.path.join(base, n))))
             for line in read_first(os.path.join(base, ".tool-versions")):
-                parts = line.split()
+                parts = line.split("#")[0].split()
                 if len(parts) > 1 and parts[0] == tool_name:
-                    found.append((parts[1], tilde(os.path.join(base, ".tool-versions"))))
-    if kind != "python" or hooked(manager):
-        for line in read_first(os.path.expanduser(glob_file)):
-            found.append((line.split()[0], "глобальная"))
+                    # asdf: «python 3.11.4 3.10.12» — нужны все перечисленные.
+                    found += [(spec, tilde(os.path.join(base, ".tool-versions"))) for spec in parts[1:]]
+    # Глобальную версию pyenv учитываем, даже если подключение не нашлось: лучше оставить лишнее.
+    for spec in specs(read_first(os.path.expanduser(glob_file)), every):
+        found.append((spec, "глобальная"))
     return found
 
 
@@ -436,9 +455,32 @@ def matching(installed, spec):
     return [v for v in installed if v.lstrip("v") == spec or v.lstrip("v").startswith(spec + ".")]
 
 
+_shell_path = []
+
+
+def shell_path():
+    if not _shell_path:
+        _shell_path.append(login_path())
+    return _shell_path[0]
+
+
 def hooked(manager):
+    """Подключён ли менеджер версий: строка в файлах оболочки (и в $ZDOTDIR) или его shims в PATH терминала."""
     rc_text = "\n".join(line for _, _, line in rc_lines())
-    return manager in rc_text
+    zdot = os.environ.get("ZDOTDIR")
+    if zdot and os.path.realpath(zdot) != os.path.realpath(HOME):
+        for n in (".zshenv", ".zprofile", ".zshrc", ".zlogin"):
+            try:
+                with open(os.path.join(zdot, n), encoding="utf-8", errors="replace") as f:
+                    rc_text += "\n" + f.read()
+            except OSError:
+                pass
+    if manager in rc_text:
+        return True
+    return any(f"/.{manager}/" in d for d in shell_path())
+
+
+PLAIN = re.compile(r"^v?\d+\.\d+(\.\d+)?$")
 
 
 def spare_versions(kind):
@@ -460,10 +502,16 @@ def spare_versions(kind):
         keep.update(m)
         for v in m:
             why.setdefault(v, src)
-    if kind == "python" and not hooked("pyenv") and not keep:
-        return installed, "pyenv не подключён в оболочке и ни один проект не просит Python через него"
+    # anaconda3-2024.02, miniforge3, pypy… по номеру с CPython не сравнить, а в conda живут окружения: не трогаем.
+    odd = {v for v in installed if not PLAIN.match(v)} if kind == "python" else set()
     if not keep:
-        keep.add(installed[-1])
+        if kind == "python" and not hooked("pyenv"):
+            spare = [v for v in installed if v not in odd]
+            return spare, ("pyenv не подключён в оболочке и ни один проект не просит Python через него" if spare else None)
+        # Самая новая — только среди обычных номеров: иначе anaconda3-2024.02 «новее» 3.12.
+        plain = [v for v in installed if PLAIN.match(v)]
+        keep.add(plain[-1] if plain else installed[-1])
+    keep |= odd
     return [v for v in installed if v not in keep], None
 
 
@@ -724,7 +772,17 @@ def brew_uninstall(name):
 
 def macports_remove():
     for plist in glob.glob("/Library/LaunchDaemons/org.macports.*.plist"):
-        if subprocess.run(["sudo", "launchctl", "bootout", "system", plist]).returncode or not trash(plist):
+        label = os.path.basename(plist)[:-6]
+        try:
+            with open(plist, "rb") as f:
+                label = plistlib.load(f).get("Label", label)
+        except Exception:
+            pass
+        if subprocess.run(["sudo", "launchctl", "bootout", "system", plist]).returncode:
+            # Не загруженная служба (113: Could not find service) — не повод бросать удаление, plist всё равно убираем.
+            if result(["sudo", "-n", "launchctl", "print", f"system/{label}"]).returncode != 113:
+                return False
+        if not trash(plist):
             return False
     ok = trash("/opt/local") if os.path.isdir("/opt/local") else True
     if os.path.isdir("/Applications/MacPorts"):
@@ -732,17 +790,19 @@ def macports_remove():
     return ok
 
 
-path = login_path()
-if not path:
-    sys.exit("Не получилось узнать PATH из zsh.")
-if args[:1] == ["clean"]:
-    clean(path)
-    sys.exit(0)
-check_path(path)
-check_rc()
-check_links(path)
-check_copies(path)
-check_versions()
-check_spare(path)
-print()
-print(f"{OK} Всё чисто." if not issues else paint("Ничего не менял. Убрать безопасное: mnrh path clean", "2"))
+if __name__ == "__main__":
+    path = login_path()
+    _shell_path.append(path)
+    if not path:
+        sys.exit("Не получилось узнать PATH из zsh.")
+    if args[:1] == ["clean"]:
+        clean(path)
+        sys.exit(0)
+    check_path(path)
+    check_rc()
+    check_links(path)
+    check_copies(path)
+    check_versions()
+    check_spare(path)
+    print()
+    print(f"{OK} Всё чисто." if not issues else paint("Ничего не менял. Убрать безопасное: mnrh path clean", "2"))
