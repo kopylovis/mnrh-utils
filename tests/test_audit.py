@@ -185,6 +185,30 @@ esac""")
         self.assertEqual(file.read_text(), "")
         self.assertEqual(next((self.home / ".config/mnrh/backup").glob("*/.zshrc")).read_text(), line)
 
+    def test_path_cleans_a_regular_zshrc(self):
+        file = self.home / ".zshrc"
+        dead = 'export PATH="$PATH:$HOME/missing/bin"\n'
+        before = 'alias ll="ls -l"\nf() {\n  echo hi\n}\n'
+        after = "setopt autocd\n"
+        file.write_text(before + dead + after)
+        self.assertIn("mnrh path clean", self.cli("path", "status"))
+        self.cli("path", "clean", "-y")
+        self.assertEqual(file.read_text(), before + after)
+        for start, end in [("f() {\n", "}\n"), ("cat <<E\n", "E\n"), ("true &&\n", ""), ("echo a \\\n", ""),
+                           ("x='\n", "'\n")]:
+            with self.subTest(start):
+                text = start + dead + end
+                file.write_text(text)
+                self.assertNotIn("-export", self.cli("path", "clean", "-n"))
+                self.cli("path", "clean", "-y")
+                self.assertEqual(file.read_text(), text)
+
+    def test_path_status_offers_clean_only_when_it_helps(self):
+        (self.home / ".zshrc").write_text("source $HOME/missing.zsh\n")
+        report = self.cli("path", "status")
+        self.assertIn("missing.zsh", report)
+        self.assertNotIn("Убрать безопасное", report)
+
     def test_port_signals(self):
         for force, replaced, expected in [(False, False, [signal.SIGTERM]),
                                           (True, True, [signal.SIGTERM]),

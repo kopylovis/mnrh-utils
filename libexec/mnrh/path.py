@@ -146,12 +146,15 @@ def check_rc():
         say(OK, "мёртвых путей и повторов нет")
 
 
+WORD = r"""("[^"]*"|'[^']*'|[^\s;&|]+)"""  # одно слово оболочки: без ; и других разделителей после кавычек
+
+
 def dead_paths(line):
     targets = []
-    m = re.search(r"(?:^|[;&|]\s*|\bthen\s+)(?:source|\.)\s+(\S+)", line)
+    m = re.search(r"(?:^|[;&|]\s*|\bthen\s+)(?:source|\.)\s+" + WORD, line)
     if m:
         targets.append(m.group(1))
-    m = re.search(r"\[\[?\s+-[sfdex]\s+(\S+)\s+\]", line)
+    m = re.search(r"\[\[?\s+-[sfdex]\s+" + WORD + r"\s+\]", line)
     if m:
         targets.append(m.group(1))
     m = re.search(r"\bPATH=(\"[^\"]*\"|'[^']*'|\S+)", line)
@@ -635,11 +638,27 @@ def check_spare(path):
 
 # ---------- чистка ----------
 
-def rc_edits(path):
+def standalone(before, shell):
+    """Строка после before стоит отдельной командой: не в блоке, функции, кавычках, heredoc или продолжении."""
+    code = "".join(before)
+    if re.search(r"(?<!<)<<(?!<)", code):
+        return False
+    last = next((line.rstrip() for line in reversed(before) if line.strip()), "")
+    if last.endswith(("\\", "&&", "|")):
+        return False
+    try:
+        return subprocess.run([shell, "-n"], input=code, text=True, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def rc_edits():
     edits = {}
     assignment = re.compile(r'(?:export +)?PATH="?(?P<value>[^"\s]+)"?')
     directory = re.compile(r"(?:/|\$HOME/)[a-zA-Z0-9_./+-]+")
-    for _, full in rc_files():
+    for short, full in rc_files():
+        shell = "/bin/zsh" if short.startswith("~/.z") else "/bin/bash"
         if os.path.islink(full):
             continue
         try:
@@ -648,22 +667,27 @@ def rc_edits(path):
         except (OSError, UnicodeError):
             continue
         lines = original.splitlines(keepends=True)
-        statements = [line.rstrip("\r\n") for line in lines if line.strip() and not line.lstrip().startswith("#")]
-        if not all(assignment.fullmatch(line) and line.count('"') in (0, 2) for line in statements):
-            continue
         kept = []
-        for line in lines:
+        for n, line in enumerate(lines):
             match = assignment.fullmatch(line.rstrip("\r\n"))
-            if match:
+            if match and line.count('"') in (0, 2):
                 parts = match["value"].split(":")
                 if len(parts) == 2 and "$PATH" in parts:
                     other = parts[1] if parts[0] == "$PATH" else parts[0]
-                    if directory.fullmatch(other) and not os.path.lexists(os.path.expandvars(other)):
+                    if directory.fullmatch(other) and not other.startswith("/Volumes/") and \
+                            not os.path.lexists(os.path.expandvars(other)) and standalone(lines[:n], shell):
                         continue
             kept.append(line)
         if kept != lines:
             edits[full] = (original, "".join(kept))
     return edits
+
+
+def home_links(path):
+    """Битые ярлыки, которые clean убирает сам: только внутри домашней папки."""
+    return [(f, why) for f, why in dead_programs(path)
+            if os.path.realpath(os.path.dirname(f)).startswith(HOME + os.sep)
+            and os.path.islink(f) and not os.path.exists(f)]
 
 
 def trash(target):
@@ -694,7 +718,7 @@ def clean(path):
     elif "--packages" in args:
         plan.extend(package_actions(path))
     else:
-        edits = rc_edits(path)
+        edits = rc_edits()
         backup = os.path.join(os.path.dirname(CONFIG), "backup", "path-" + str(time.time_ns()))
 
         def write_rc():
@@ -715,9 +739,8 @@ def clean(path):
             plan.append(("\n".join(diff), None))
         if edits:
             plan.append((f"Бэкап оболочки · {tilde(backup)}", write_rc))
-        for f, why in dead_programs(path):
-            if os.path.realpath(os.path.dirname(f)).startswith(HOME + os.sep) and os.path.islink(f) and not os.path.exists(f):
-                plan.append((f"{tilde(f)} — {why}", lambda f=f: os.path.islink(f) and not os.path.exists(f) and trash(f)))
+        for f, why in home_links(path):
+            plan.append((f"{tilde(f)} — {why}", lambda f=f: os.path.islink(f) and not os.path.exists(f) and trash(f)))
 
     if not plan:
         print(f"{OK} Чистить нечего.")
@@ -805,4 +828,9 @@ if __name__ == "__main__":
     check_versions()
     check_spare(path)
     print()
-    print(f"{OK} Всё чисто." if not issues else paint("Ничего не менял. Убрать безопасное: mnrh path clean", "2"))
+    if not issues:
+        print(f"{OK} Всё чисто.")
+    elif rc_edits() or home_links(path):
+        print(paint("Ничего не менял. Убрать безопасное: mnrh path clean", "2"))
+    else:
+        print(paint("Ничего не менял. Автоматически убрать нечего, остальное правится вручную по подсказкам выше.", "2"))
