@@ -28,6 +28,14 @@ class PathTest(unittest.TestCase):
         for n in names:
             (self.versions / n).mkdir()
 
+    def test_quoted_path_before_a_semicolon(self):
+        env = self.root / "env"
+        line = f'if [ -f "{env}" ]; then . "{env}"; fi'
+        self.assertEqual(pathcmd.dead_paths(line), [str(env)])
+        env.touch()
+        self.assertEqual(pathcmd.dead_paths(line), [])
+        self.assertEqual(pathcmd.dead_paths(f"source {env}; true"), [])
+
     def test_java8_is_not_major_1(self):
         self.assertEqual(pathcmd.jdk_major("1.8.0"), "1.8")
         self.assertEqual(pathcmd.jdk_major("17.0.2"), "17")
