@@ -324,6 +324,28 @@ class DiskTest(unittest.TestCase):
         self.assertIn("уже удалено", out.getvalue())
         self.assertNotIn("В Корзине", out.getvalue())
 
+    def test_agentmeister_caches(self):
+        for path in ("Library/Caches/agentmeister/Browser/chrome/a", ".cache/agentmeister/sessions-index/a",
+                     ".cache/agentmeister/app-state/a", ".cache/agentmeister/logs/s/a.log", ".cache/agentmeister/shots/a.png",
+                     ".cache/agentmeister/remote/uploads/a", ".cache/agentmeister/slim-backup/new.jsonl.gz",
+                     ".cache/mnrh/slim-backup/old.jsonl.gz", ".cache/other/a"):
+            self.write(path)
+        with patch.object(disk, "du_bytes", return_value=disk.CACHE_MIN):
+            disk.scan_app_caches()
+        found = {it.label: {os.path.relpath(p, self.root) for p in it.paths} for it in disk.items}
+        self.assertEqual(found, {
+            "кеш other": {".cache/other"},
+            "кеш браузера Agentmeister": {"Library/Caches/agentmeister/Browser"},
+            "кеш Agentmeister: индекс и список сессий": {".cache/agentmeister/sessions-index", ".cache/agentmeister/app-state"},
+            "резервные копии agentmeister sessions slim": {".cache/agentmeister/slim-backup/new.jsonl.gz",
+                                                             ".cache/mnrh/slim-backup/old.jsonl.gz"}})
+        self.assertTrue(all(it.level == disk.REVIEW and not it.marked for it in disk.items))
+        disk.items.clear()
+        disk.covered.clear()
+        with patch.object(disk, "du_bytes", return_value=disk.CACHE_MIN // 2 - 1):
+            disk.scan_app_caches()
+        self.assertEqual([it.label for it in disk.items], ["резервные копии agentmeister sessions slim"])
+
 
 if __name__ == "__main__":
     unittest.main()

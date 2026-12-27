@@ -232,6 +232,9 @@ Homebrew, снимки старых версий `mnrh shot`, файлы ста�
 - индексы текущих Android Studio и JetBrains, кеш Chrome, крупные (от 100 МиБ) кеши
   приложений в `~/Library/Caches` и `~/.cache`, node_modules, Корзина, резервные копии
   `agentmeister sessions slim`, старые runtime и символы iOS для отладки;
+- кеш браузера Agentmeister (`~/Library/Caches/agentmeister`), индекс и список сессий из
+  `~/.cache/agentmeister`. Логи сборок, снимки и файлы с телефона в той же папке не предлагаются:
+  сами они не вернутся;
 - загрузки текущих версий Homebrew (`brew cleanup --prune=all`), скачанные модули Go
   (`go clean -modcache`), пакеты Dart и Flutter в `~/.pub-cache`;
 - записи Instruments (`.trace`, `.ktrace`) в проектах, на Рабочем столе, в Загрузках,

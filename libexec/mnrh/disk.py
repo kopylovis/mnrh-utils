@@ -405,17 +405,37 @@ FRIENDLY = {"com.unity3d.UnityEditor": ("Unity Editor", "Unity"),
             "com.tinyspeck.slackmacgap": ("Slack", "Slack"), "ru.keepcoder.Telegram": ("Telegram", "Telegram"),
             "com.microsoft.VSCode.ShipIt": ("VS Code: загруженные обновления", None)}
 SKIP_CACHES = {"Homebrew", "pip", "org.swift.swiftpm", "CocoaPods", "JetBrains", "Google", "CloudKit"}
+CACHE_MIN = 100 * 1048576
+
+
+def scan_agentmeister():
+    """Папок agentmeister две. В ~/Library/Caches лежит кеш браузера, который приложение открывает через proxy. В
+    ~/.cache/agentmeister рядом с кешем лежат логи сборок, снимки, файлы с телефона и состояние открытых сессий, сами они
+    не вернутся, поэтому предлагается только то, что стирает и само приложение (AppCache в AppRestart.swift)."""
+    own = os.path.join(HOME, ".cache", "agentmeister")
+    for label, paths, app, hint in (
+            ("кеш браузера Agentmeister", glob.glob(os.path.join(L, "Caches", "[Aa]gentmeister", "Browser")),
+             "Google Chrome", "вход на сайты сохранится"),
+            ("кеш Agentmeister: индекс и список сессий", [os.path.join(own, d) for d in ("sessions-index", "app-state")],
+             None, "приложение пересоздаст")):
+        size = sum(du_bytes(p) for p in paths if os.path.isdir(p))
+        if size >= CACHE_MIN:
+            add(REVIEW, label, paths, size=size, app=app, hint=hint)
+    # До переименования копии лежали в ~/.cache/mnrh
+    add(REVIEW, "резервные копии agentmeister sessions slim",
+        [p for name in ("agentmeister", "mnrh") for p in glob.glob(os.path.join(HOME, ".cache", name, "slim-backup", "*"))],
+        hint="после удаления сжатие уже не вернуть через --undo")
 
 
 def scan_app_caches():
     for base in (os.path.join(L, "Caches"), os.path.join(HOME, ".cache")):
         for p in glob.glob(os.path.join(base, "*")):
             name = os.path.basename(p)
-            if name in SKIP_CACHES or name.startswith("com.apple.") or name == "mnrh" or not os.path.isdir(p) \
+            if name in SKIP_CACHES or name.startswith("com.apple.") or name.lower() in ("mnrh", "agentmeister") or not os.path.isdir(p) \
                     or os.path.realpath(p) in covered:
                 continue
             size = du_bytes(p)
-            if size < 100 * 1048576:
+            if size < CACHE_MIN:
                 continue
             label, app = FRIENDLY.get(name, (name, None))
             add(REVIEW, f"кеш {label}", [p], size=size, app=app, hint="приложение пересоздаст")
@@ -429,10 +449,8 @@ def scan_app_caches():
             ide = re.match(r"([A-Za-z]+?)(\d{4}\.\d+)$", os.path.basename(p))
             add(REVIEW, f"кеш JetBrains {os.path.basename(p)}" + (": индексы" if ide else ""), [p],
                 hint="переиндексирует при запуске" if ide else "приложение пересоздаст")
-    mnrh = os.path.join(HOME, ".cache", "mnrh")
-    add(SAFE, "снимки старых версий mnrh shot", [os.path.join(mnrh, "shots")])
-    add(REVIEW, "резервные копии agentmeister sessions slim", glob.glob(os.path.join(mnrh, "slim-backup", "*")),
-        hint="после удаления сжатие уже не вернуть через --undo")
+    scan_agentmeister()
+    add(SAFE, "снимки старых версий mnrh shot", [os.path.join(HOME, ".cache", "mnrh", "shots")])
 
 
 
