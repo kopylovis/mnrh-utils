@@ -32,6 +32,15 @@ class Ask(unittest.TestCase):
         self.assertEqual(launcher.ask("off <имя>", FakeScreen(" Telegram ")), ["off", "Telegram"])
         self.assertEqual(launcher.ask("<Приложение>", FakeScreen("Visual Studio Code ")), ["Visual Studio Code"])
 
+    def test_video_path(self):
+        registry = ROOT / "share/mnrh/commands.tsv"
+        actions = launcher.load(registry, "video")[0][3]
+        path = "/tmp/Моя запись.mov"
+        for value in (path, f"'{path}'", r"/tmp/Моя\ запись.mov "):
+            self.assertEqual(launcher.ask(actions[0][0], FakeScreen(value)), [path])
+            self.assertEqual(launcher.ask(actions[1][0], FakeScreen(value)), ["--crf", "28", path])
+        self.assertIsNone(launcher.ask(actions[0][0], FakeScreen(None)))
+
     def test_empty(self):
         for value in ("", "   ", None):
             self.assertIsNone(launcher.ask("kill <порт>", FakeScreen(value)))

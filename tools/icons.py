@@ -36,6 +36,8 @@ ICONS = {
     "fix": ("🔧", CHECK, '<path d="M19.5 8.5a4.5 4.5 0 0 0-4.6 6l-6.4 6.4a1.8 1.8 0 0 0 2.6 2.6l6.4-6.4a4.5 4.5 0 0 0 6-4.6l-2.8 2.8-3-.7-.7-3z"/>'),
     "path": ("🧭", CHECK, '<circle cx="16" cy="16" r="8"/><path d="M19.5 12.5 17.5 17.5 12.5 19.5 14.5 14.5z"/>'),
     "outdated": ("⏰", CHECK, '<circle cx="16" cy="16.5" r="7.5"/><path d="M16 12.5v4l2.8 2"/>'),
+    "video": ("🎬", MAC, '<rect x="7.5" y="9" width="17" height="14" rx="3"/>'
+                         '<path d="M14 12.5v7l6-3.5z" fill="#fff" stroke="none"/>'),
     "login": ("🚪", MAC, '<path d="M17 9h5v14h-5M9 16h9M14 12l4 4-4 4"/>'),
     "sleep": ("😴", MAC, '<path d="M21.5 18.5a7.5 7.5 0 1 1-8-9.5 6 6 0 0 0 8 9.5z"/>'),
     "scroll": ("🐭", MAC, '<rect x="11" y="8" width="10" height="16" rx="5"/><path d="M16 11v3"/>'),

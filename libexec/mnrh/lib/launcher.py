@@ -74,6 +74,14 @@ def ask(action, screen, title="", note=()):
             value = (screen.ask(p[1:-1], title=title, note=note) or "").strip()
             if not value:
                 return None
+            if p == "<путь к видео>" and not os.path.exists(os.path.expanduser(value)):
+                # При перетаскивании из Finder терминал экранирует пробелы или добавляет кавычки.
+                try:
+                    parts = shlex.split(value)
+                except ValueError:
+                    parts = []
+                if len(parts) == 1:
+                    value = parts[0]
             # «8080 » или «Telegram » с пробелом в конце команда не узнала бы
             out += [v for v in re.split(r"[\s,]+", value) if v] if p[1:-1] in MANY else [value]
         else:
@@ -89,7 +97,7 @@ def dim(text):
 ICONS = {"ssh": "🔑", "ram": "🧠",
          "disk": "💽", "backup": "💾", "gradle": "🐘", "kotlin": "🟣", "build-tools": "🔨", "sim": "📱",
          "doctor": "🏥", "fix": "🔧", "path": "🧭", "outdated": "⏰", "login": "🚪", "sleep": "😴", "scroll": "🐭",
-         "nomusic": "🔇", "uninstall": "🧹", "ports": "🔌"}
+         "video": "🎬", "nomusic": "🔇", "uninstall": "🧹", "ports": "🔌"}
 
 
 def icon(name):
