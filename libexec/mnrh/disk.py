@@ -800,7 +800,19 @@ def top_limit():
     return 15
 
 
+def audit_files():
+    from fileaudit import inspect_files
+    findings, skipped = inspect_files(HOME, projects(include_worktrees=True))
+    print(paint("Файлы для проверки · без удаления", "1;34"))
+    for note, path in findings[:50]:
+        name = "".join(c if c.isprintable() else "?" for c in tilde(path))
+        print(f"  {note} · {name}")
+    print(f"Найдено: {len(findings)}, показано: {min(50, len(findings))}, ошибок чтения: {skipped}.")
+    print("Сверь с проектами и резервными копиями. Расширение файла само по себе не доказывает ошибку.")
+
+
 def disk_audit():
+    audit_files()
     print(paint("Дополнительная проверка · только просмотр", "1;34"))
     system = {f"{VOLUME}/macOS Install Data": "остатки установщика macOS",
               "/Library/Developer/CoreSimulator/Caches": "системный кеш симуляторов",
