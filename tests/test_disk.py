@@ -15,6 +15,8 @@ import disktools as dt
 import exclusions
 import mnrhlib
 import snapshots
+import tempcheck
+import tempview
 
 
 class DiskTest(unittest.TestCase):
@@ -78,6 +80,165 @@ class DiskTest(unittest.TestCase):
             self.write(zipfile.with_suffix(".extracted") / "file")
         self.assertEqual({Path(p).name for p in dt.unity_duplicates(str(folder))},
                          {"UnityHubSetup-test (0).zip", "UnityHubSetup-test (0).extracted"})
+
+    def test_temp_inventory_counts_files_once_and_skips_links(self):
+        apk = self.write("pad/build/app.apk", os.urandom(16384))
+        root = self.root / "pad"
+        os.link(apk, root / "build/copy.apk")
+        (root / ".git").mkdir()
+        (root / "link").symlink_to(self.dev, target_is_directory=True)
+        self.write("Developer/private", os.urandom(16384))
+        sizes, kinds, _, repos, errors = tempview.inventory(root)
+        size = apk.stat().st_blocks * 512
+        self.assertEqual((dict(sizes), dict(kinds)), ({"build": size}, {".apk": size}))
+        self.assertEqual((repos, errors), (1, 0))
+
+    def test_temp_usage_checks_path_boundaries_and_failure(self):
+        base = "/private/tmp/123/scratchpad"
+        output = (b"p42\0cadb\0\nfcwd\0n/tmp/123/scratchpad/build\0\n"
+                  b"f4\0n/private/tmp/123/scratchpad2/file\0\nf5\0n//\0")
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)):
+            self.assertEqual(tempview.usage({base})[base], {("adb", "42", "рабочая папка", "build")})
+        with patch.object(subprocess, "run", side_effect=OSError):
+            self.assertIsNone(tempview.usage({base}))
+
+    def test_temp_sessions_group_subagents_and_check_process(self):
+        path = f"/private/tmp/claude-{os.getuid()}/s/123/scratchpad"
+        data = (path + "/one " + path + "/two").encode()
+        self.write(".claude/projects/project/example.jsonl", data)
+        self.write(".claude/projects/project/example/subagents/agent.jsonl", data)
+        self.write(".claude/projects/project/other.jsonl", (path + "2").encode())
+        self.write(".claude/sessions/42.json", b'{"pid":42,"sessionId":"example"}')
+        ps = subprocess.CompletedProcess([], 0, b" 42 /bin/claude\n 43 /bin/other\n")
+        with patch.object(subprocess, "run", return_value=ps):
+            hits, live, errors = tempview.references(self.root, {path})
+        self.assertEqual((hits[path], live, errors), ({"example"}, {"example"}, 0))
+
+    def test_temp_default_skips_sessions_and_refuses_deletion(self):
+        self.write("pad/.git/HEAD")
+        output = io.StringIO()
+        with patch.object(tempview, "references") as refs, patch.object(tempview, "usage", return_value=None):
+            with redirect_stdout(output):
+                tempview.show([(str(self.root), [str(self.root / "pad")])], disk.human, self.root)
+            refs.assert_not_called()
+        self.assertIn("Не удалось проверить открытые файлы", output.getvalue())
+        self.assertIn(".git", output.getvalue())
+        for option in ("-y", "--apply", "clean"):
+            with patch.object(disk, "args", ["temp", option]), self.assertRaises(SystemExit):
+                disk.main()
+        self.assertTrue((self.root / "pad/.git/HEAD").exists())
+
+    def test_temp_compare_bytes_renames_links_and_exclusions(self):
+        pad = self.root / "pad"
+        self.write("pad/source.txt", b"alpha")
+        self.write("pad/other", b"bravo")
+        self.write("Developer/source.txt", b"delta")
+        self.write("Developer/renamed", b"alpha")
+        self.write("Developer/build/other", b"bravo")
+        self.write("Developer/remove/other", b"bravo")
+        (self.dev / "alias").symlink_to(pad / "other")
+        (pad / "alias").symlink_to(self.dev, target_is_directory=True)
+        index = tempcheck.Projects(self.dev, [pad, self.dev / "remove"])
+        report = tempcheck.inspect(str(pad), index)
+        self.assertEqual(report.count, {"found": 1, "missing": 1})
+        self.assertEqual(report.size, {"found": 5, "missing": 5})
+        self.assertEqual(report.special, 1)
+        self.assertTrue(report.reason())
+        self.assertIn("renamed", report.examples["found"][0][1])
+        self.assertEqual(tempcheck.inspect(str(pad), tempcheck.Projects(pad, [pad])).count["found"], 0)
+
+    def test_temp_protects_unknown_and_changed_copy(self):
+        f = self.write("pad/file", b"first")
+        g = self.write("Developer/file", b"first")
+        index = tempcheck.Projects(self.dev, [f.parent])
+        def reason():
+            return tempcheck.inspect(str(f.parent), index, guard=True).reason()
+        self.assertFalse(reason())
+        g.write_bytes(b"other")
+        self.assertTrue(reason())
+        with patch.object(tempcheck, "digest", side_effect=OSError):
+            self.assertTrue(reason())
+        (f.parent / ".git").mkdir()
+        self.assertTrue(tempcheck.inspect(str(f.parent), tempcheck.Projects(self.dev, []), guard=True).reason())
+
+    def test_temp_git_local_worktree_staged_new_and_disabled_filter(self):
+        f = self.write("Developer/main/tracked")
+        self.git("init", "-q")
+        self.git("add", "tracked")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", "test")
+        repo = str(f.parent)
+        self.assertEqual(tempcheck.git_state(repo), {"local"})
+        self.git("update-ref", "refs/remotes/origin/test", "HEAD")
+        self.assertEqual(tempcheck.git_state(repo), set())
+        other = self.root / "linked"
+        self.git("worktree", "add", "--detach", str(other))
+        self.assertEqual(tempcheck.git_state(str(other)), set())
+        self.write("Developer/main/new")
+        f.write_bytes(b"edited")
+        self.assertEqual(tempcheck.git_state(repo), {"tracked", "new"})
+        self.git("add", "tracked")
+        self.assertEqual(tempcheck.git_state(repo), {"tracked", "new"})
+        self.git("config", "filter.test.clean", "false")
+        self.assertEqual(tempcheck.git_state(repo), {"unknown"})
+        self.assertEqual(tempcheck.git_state(str(self.root)), {"unknown"})
+
+    def test_scratchpad_manual_plan_rechecks_and_trashes_only_matching_folder(self):
+        f = self.write("123/scratchpad/data")
+        copy = self.write("Developer/copied")
+        path = str(f.parent)
+        groups = [("Claude", str(self.root), [path])]
+        with patch.object(disk, "temp_candidates", return_value=groups), patch.object(dt, "stale_temp", return_value=True), \
+                patch.object(dt, "open_paths", return_value=set()), patch.object(tempview, "references") as refs, \
+                redirect_stdout(io.StringIO()):
+            disk.scan_extra_caches()
+            item = next(it for it in disk.items if path in it.paths)
+            item.size = 3
+            self.assertEqual(item.level, disk.REVIEW)
+            self.assertFalse(item.marked)
+            for refs.return_value in (({}, None, 0), ({}, set(), 1), ({path: {"live"}}, {"live"}, 0)):
+                self.assertEqual(disk.plan([item]), [])
+            refs.return_value = {}, set(), 0
+            self.assertEqual(disk.plan([item]), [item])
+            copy.write_bytes(b"xyz")
+            self.assertEqual(disk.run_cleanup([item]), 1)
+            self.assertTrue(f.exists())
+            copy.write_bytes(f.read_bytes())
+            with patch.object(dt, "open_paths", side_effect=[set(), {str(f)}]):
+                self.assertEqual(disk.plan([item]), [])
+            self.assertEqual(disk.run_cleanup([item]), 0)
+            self.assertEqual((self.root / ".Trash/scratchpad-123/data").read_bytes(), b"abc")
+            self.assertTrue(copy.exists())
+
+    def test_temp_check_is_read_only_and_sessions_are_optional(self):
+        f = self.write("123/scratchpad/small")
+        groups = [(str(self.root), [str(f.parent)])]
+        with patch.object(disk, "temporary_groups", return_value=groups), patch.object(disk, "args", ["temp", "--check"]), \
+                patch.object(tempview, "usage", return_value={}), patch.object(tempview, "references") as refs, \
+                redirect_stdout(io.StringIO()) as out:
+            disk.main()
+            refs.assert_not_called()
+        self.assertIn("Копия не найдена · файлов 1", out.getvalue())
+        self.assertTrue(f.exists())
+
+    def test_temporary_audit_separates_busy_and_unknown(self):
+        path = self.write("session/data", os.urandom(2 * 1048576))
+        groups = [("session", str(self.root), [str(path.parent)])]
+        with patch.object(disk, "temp_candidates", return_value=groups):
+            for opened, note in [(None, "неизвестна"), ({str(path)}, "есть открытые"), (set(), "свежие")]:
+                out = io.StringIO()
+                with patch.object(dt, "open_paths", return_value=opened), redirect_stdout(out):
+                    disk.audit_temporary()
+                self.assertIn(note, out.getvalue())
+                self.assertFalse(disk.items)
+            old = time.time() - 172800
+            for entry in (path, path.parent):
+                os.utime(entry, (old, old))
+            with patch.object(dt, "open_paths", return_value=set()), redirect_stdout(io.StringIO()) as out:
+                disk.audit_temporary()
+            self.assertIn("старше суток", out.getvalue())
+            self.assertTrue(path.exists())
+            self.assertFalse(disk.items)
 
     def test_temp_and_open_files(self):
         path = self.write("scratchpad/dir/new")
