@@ -23,6 +23,8 @@ if __name__ == "__main__" and has_flag(args, "-h", "--help"):
     print("mnrh disk              меню с действиями (без терминала — то же, что status)")
     print("mnrh disk status       что можно почистить: безопасное и то, что удалять осознанно")
     print("mnrh disk audit        кандидаты на очистку и крупные папки для ручной проверки, без удаления")
+    print("mnrh disk temp         временные папки, размеры, процессы и типы файлов")
+    print("mnrh disk temp --check проверка Git и поиск копий в проектах. --sessions ищет пути в журналах Claude")
     print("mnrh disk clean        отметить в списке, что удалить (безопасное уже отмечено), и удалить")
     print("mnrh disk clean -n     показать план автоматической очистки без удаления")
     print("mnrh disk clean -y     без вопросов удалить безопасное, что в меню отмечено заранее, для скриптов")
@@ -471,7 +473,13 @@ def scan_extra_caches():
         for path in paths:
             if dt.direct_path(path, base) and dt.stale_temp(path):
                 name = path if base == "/private/tmp" else os.path.basename(path)
-                add(REVIEW, name, [path], group=title, guard=("temp", base))
+                if os.path.basename(path) == "scratchpad":
+                    group_hints[title] = "в Корзину после сверки Git, копий и журналов сессий · disk temp --check"
+                    TO_TRASH.add(title)
+                    add(REVIEW, name, [path], group=title, guard=("scratchpad", base),
+                        action=lambda p=path: to_trash(p, "scratchpad-" + os.path.basename(os.path.dirname(p))))
+                else:
+                    add(REVIEW, name, [path], group=title, guard=("temp", base))
 
 
 def temp_candidates():
@@ -560,9 +568,9 @@ def last_used(path):
     return when
 
 
-def to_trash(path):
+def to_trash(path, name=None):
     trash = os.path.join(HOME, ".Trash")
-    name = os.path.basename(path)
+    name = name or os.path.basename(path)
     target = os.path.join(trash, name)
     n = 1
     while os.path.lexists(target):
@@ -800,6 +808,34 @@ def top_limit():
     return 15
 
 
+def temporary_groups():
+    for _, base, group in temp_candidates():
+        yield base, group
+    yield "/private/tmp", [f"/private/tmp/android-{os.path.basename(HOME)}"]
+
+
+def audit_temporary():
+    """Показываем и занятые папки, не добавляя их в список очистки."""
+    candidates = [p for base, group in temporary_groups() for p in group
+                  if os.path.isdir(p) and dt.direct_path(p, base)]
+    large = [(size, path) for path, size in sizes_of(candidates).items() if size >= MIN_SHOW]
+    if not large:
+        return
+    opened = dt.open_paths()
+    print(paint("Временные папки · только диагностика", "1;34"))
+    for size, path in sorted(large, reverse=True):
+        if opened is None:
+            state = "занятость неизвестна"
+        elif dt.in_use([path], opened):
+            state = "есть открытые файлы"
+        elif dt.stale_temp(path):
+            state = "старше суток, открытых файлов не видно · проверить содержимое"
+        else:
+            state = "свежие изменения или неполная проверка"
+        print(f"  {size_col(size)}  {tilde(path)} · {state}")
+    print("Сюда входят и временные папки из предыдущих разделов. Размеры не суммируются.")
+
+
 def disk_audit():
     print(paint("Дополнительная проверка · только просмотр", "1;34"))
     system = {f"{VOLUME}/macOS Install Data": "остатки установщика macOS",
@@ -828,7 +864,7 @@ def disk_audit():
                     "Application Support/*/updates", "Caches/*"):
         paths.extend(glob.glob(os.path.join(glob.escape(L), pattern)))
     paths.extend(children(os.path.join(HOME, ".cache")))
-    paths.extend(p for _, _, group in temp_candidates() for p in group)
+    audit_temporary()
     for project in projects(include_worktrees=True):
         for name in ("build", "Builds", "Library", ".build", "out", "dist", "target"):
             paths.append(os.path.join(project, name))
@@ -1017,7 +1053,20 @@ def show(title, group, parts_shown=SHOW_PARTS):
     print(paint(f"  {human(sum(i.size for i in group)):>9}  сумма размеров", "1") + "\n")
 
 
-def guard_reason(it, opened):
+def scratch_checks(chosen):
+    paths = {p for it in chosen if it.guard and it.guard[0] == "scratchpad" for p in it.paths}
+    if not paths or audit:
+        return None
+    import tempcheck
+    import tempview
+    print("Сверяю папки Claude с проектами и журналами сессий…", flush=True)
+    excluded = {p for _, group in temporary_groups() for p in group}
+    excluded.update(p for it in chosen for p in it.paths)
+    projects = tempcheck.Projects(DEV, excluded)
+    return projects, tempview.references(HOME, paths)
+
+
+def guard_reason(it, opened, checks=None):
     if not it.guard:
         return ""
     kind, base = it.guard
@@ -1028,8 +1077,25 @@ def guard_reason(it, opened):
     if kind == "orphan" and (not set(it.paths) <= set(orphan_paths())
                              or any(time.time() - last_change(p) < RECENT_DAYS * 86400 for p in it.paths)):
         return "данные изменились или приложение установлено"
-    if kind == "temp" and not all(dt.stale_temp(path) for path in it.paths):
+    if kind in ("temp", "scratchpad") and not all(dt.stale_temp(path) for path in it.paths):
         return "временные файлы ещё используются или изменились"
+    if kind == "scratchpad":
+        if checks is None or len(it.paths) != 1:
+            return "нужна отдельная сверка при ручном выборе"
+        import tempcheck
+        path = it.paths[0]
+        projects, (hits, live, errors) = checks
+        if errors or live is None:
+            return "не удалось проверить сессии Claude"
+        if live.intersection(hits.get(path, set())):
+            return "путь упомянут в запущенной сессии Claude"
+        report = tempcheck.inspect(path, projects, guard=True)
+        if report.reason():
+            return report.reason()
+        if projects.errors:
+            return "поиск копий в проектах не завершён"
+        if not dt.direct_path(path, base) or not dt.stale_temp(path) or dt.in_use([path], dt.open_paths()):
+            return "папка занята, изменилась или недоступна"
     if kind == "project" and not all(dt.ignored_output(base, path) for path in it.paths):
         return "состав проекта изменился, проверь Git"
     if kind == "updates" and not set(it.paths).issubset(dt.unity_duplicates(base)):
@@ -1050,11 +1116,13 @@ def remove(it):
 
 
 def plan(chosen):
+    checks = scratch_checks(chosen)
     opened = dt.open_paths() if any(it.guard for it in chosen) else None
     pending = []
     for it in chosen:
-        if app_running(it.app) or blocked(it) or guard_reason(it, opened):
-            print(paint(f"  Пропущено · {label_of(it)} · занят или не удалось проверить", "33"))
+        reason = "занят" if app_running(it.app) or blocked(it) else guard_reason(it, opened, checks)
+        if reason:
+            print(paint(f"  Пропущено · {label_of(it)} · {reason}", "33"))
         else:
             pending.append(it)
     trash = sum(it.size for it in pending if it.group in TO_TRASH)
@@ -1080,6 +1148,7 @@ def plan(chosen):
 
 
 def run_cleanup(chosen, skipped=0, ask=False):
+    checks = scratch_checks(chosen)
     opened = dt.open_paths() if any(it.guard for it in chosen) else None
     sys.stdout.flush()
     removed = []
@@ -1093,7 +1162,7 @@ def run_cleanup(chosen, skipped=0, ask=False):
             print(f"  {paint('✓', '32')} {name} · уже удалено", flush=True)
             continue
         try:
-            reason = f"закрой {app_name(it)}" if app_running(it.app) else guard_reason(it, opened)
+            reason = f"закрой {app_name(it)}" if app_running(it.app) else guard_reason(it, opened, checks)
             if reason:
                 print(f"  {paint('пропущено', '33')} · {name} · {reason}")
                 skipped += 1
@@ -1173,6 +1242,13 @@ def choose(previous=None):
 
 def main():
     dry = clean_options(args[1:]) if apply else False
+    if args[:1] == ["temp"]:
+        if set(args[1:]) - {"--sessions", "--check"} or len(args) != len(set(args)):
+            sys.exit("mnrh disk temp [--check] [--sessions] · только просмотр")
+        import tempview
+        tempview.show(temporary_groups(), human, HOME, sessions="--sessions" in args,
+                      check=DEV if "--check" in args else None)
+        return
     if args[:1] == ["snapshots"]:
         if len(args) != 1:
             sys.exit("mnrh disk snapshots не принимает параметры. Удаление доступно только в меню.")
@@ -1199,6 +1275,7 @@ def main():
     if not apply:
         show("Безопасно, пересоздается само:", safe)
         show("Осознанно, прочитай пояснение:", review, len(review) if audit else SHOW_PARTS)
+        print("Временные папки, включая занятые · mnrh disk temp")
         if audit:
             if items:
                 print(paint("Оценка для всех доступных пунктов без системных папок", "1;34"))
@@ -1256,7 +1333,7 @@ def main():
         print()
         pending = plan(chosen)
         if not pending:
-            print("Все выбранные пункты заняты. Ничего не удалено.")
+            print("Все выбранные пункты пропущены. Ничего не удалено.")
             sys.exit(0)
         answer = choice("Удалить?", [("go", "Удалить", "yд"), ("back", "← К списку", "nн"), ("quit", "Выйти", "qй")],
                         default=1, back="back")
