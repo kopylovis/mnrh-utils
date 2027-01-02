@@ -285,6 +285,11 @@ def clone_id(path):
 
 def estimate(paths, exclude=()):
     """Блоки файлов в выборе. Снимки и общие блоки вне выбора могут уменьшить реальный выигрыш."""
+    return sum(estimate_groups(paths, exclude).values())
+
+
+def estimate_groups(paths, exclude=()):
+    """Общие блоки относятся к первому пути в порядке сортировки."""
     seen = set()
 
     def count(path):
@@ -307,4 +312,4 @@ def estimate(paths, exclude=()):
 
     for path in exclude:
         scan(path)
-    return sum(scan(path) for path in sorted(set(paths)))
+    return {path: scan(path) for path in sorted(set(paths))}
