@@ -293,7 +293,10 @@ def estimate_groups(paths, exclude=()):
     seen = set()
 
     def count(path):
-        s = os.lstat(path)
+        try:
+            s = os.lstat(path)
+        except FileNotFoundError:
+            return 0  # временные копии исчезают, пока идёт подсчёт
         size = s.st_blocks * 512
         if not size or not stat.S_ISREG(s.st_mode):
             return size
@@ -304,11 +307,15 @@ def estimate_groups(paths, exclude=()):
         seen.add(key)
         return size
 
+    def failed(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
     def scan(path):
         if not os.path.isdir(path) or os.path.islink(path):
             return count(path)
         return sum(count(os.path.join(root, name))
-                   for root, _, files in os.walk(path, onerror=_raise_walk_error) for name in files)
+                   for root, _, files in os.walk(path, onerror=failed) for name in files)
 
     for path in exclude:
         scan(path)

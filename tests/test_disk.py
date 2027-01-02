@@ -291,6 +291,23 @@ class DiskTest(unittest.TestCase):
             with patch.object(disk, "CHROME", str(self.root / "absent")):
                 self.assertEqual(disk.top_sizes([root])[root], size + first.stat().st_blocks * 512)
 
+    def test_estimate_survives_a_clone_that_disappears(self):
+        kept = self.write("clones/a/file", os.urandom(16384))
+        gone = self.write("clones/b/file", os.urandom(16384))
+        size = kept.stat().st_blocks * 512
+        real = os.lstat
+
+        def lstat(path, *args, **kw):
+            if os.fspath(path) == str(gone):
+                raise FileNotFoundError(path)
+            return real(path, *args, **kw)
+
+        root = str(kept.parents[1])
+        with patch.object(os, "lstat", lstat):
+            self.assertEqual(dt.estimate([root]), size)
+        with patch.object(os, "lstat", side_effect=PermissionError), self.assertRaises(PermissionError):
+            dt.estimate([str(kept)])
+
     def test_top_unreadable_clones_are_not_replaced_by_raw_sizes(self):
         root = str(self.write("tmp/X/clones/file").parent)
         out = io.StringIO()
