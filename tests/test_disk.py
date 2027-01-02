@@ -272,6 +272,50 @@ class DiskTest(unittest.TestCase):
         self.assertEqual([it.label for it in disk.items], ["символы старых версий iOS для отладки на устройстве"])
         self.assertEqual(len(disk.items[0].paths), 3)
 
+    def test_top_counts_chrome_clones_once(self):
+        app = self.write("app/framework", os.urandom(16384))
+        first = self.write("tmp/X/clones/a/framework", app.read_bytes())
+        second = self.write("tmp/X/clones/b/framework", app.read_bytes())
+        extra = self.write("tmp/X/clones/b/extra", os.urandom(32768))
+        root = str(first.parents[1])
+        parent = str(first.parents[3])
+        size = extra.stat().st_blocks * 512
+        with patch.object(disk, "CHROME_CLONES", root), patch.object(disk, "CHROME", str(app.parent)), \
+                patch.object(dt, "clone_id", return_value=123), redirect_stdout(io.StringIO()):
+            with patch.object(disk, "du_local", return_value=42) as du:
+                self.assertEqual(disk.top_sizes([parent]), {parent: 42 + size})
+                du.assert_called_once_with(parent, ignore="clones")
+            self.assertEqual(disk.top_sizes([root]), {root: size})
+            self.assertEqual(disk.top_sizes(disk.children(root)),
+                             {str(first.parent): 0, str(second.parent): size})
+            with patch.object(disk, "CHROME", str(self.root / "absent")):
+                self.assertEqual(disk.top_sizes([root])[root], size + first.stat().st_blocks * 512)
+
+    def test_estimate_survives_a_clone_that_disappears(self):
+        kept = self.write("clones/a/file", os.urandom(16384))
+        gone = self.write("clones/b/file", os.urandom(16384))
+        size = kept.stat().st_blocks * 512
+        real = os.lstat
+
+        def lstat(path, *args, **kw):
+            if os.fspath(path) == str(gone):
+                raise FileNotFoundError(path)
+            return real(path, *args, **kw)
+
+        root = str(kept.parents[1])
+        with patch.object(os, "lstat", lstat):
+            self.assertEqual(dt.estimate([root]), size)
+        with patch.object(os, "lstat", side_effect=PermissionError), self.assertRaises(PermissionError):
+            dt.estimate([str(kept)])
+
+    def test_top_unreadable_clones_are_not_replaced_by_raw_sizes(self):
+        root = str(self.write("tmp/X/clones/file").parent)
+        out = io.StringIO()
+        with patch.object(disk, "CHROME_CLONES", root), patch.object(dt, "estimate_groups", side_effect=OSError), \
+                patch.object(disk, "du_local", return_value=17), redirect_stdout(out):
+            self.assertEqual(disk.top_sizes([str(self.root)]), {str(self.root): 17})
+        self.assertIn("не включён", out.getvalue())
+
     def test_top_folder_named_like_number(self):
         self.write("2024/big", os.urandom(3 * 1048576))
         cwd = os.getcwd()

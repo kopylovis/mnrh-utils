@@ -285,10 +285,18 @@ def clone_id(path):
 
 def estimate(paths, exclude=()):
     """Блоки файлов в выборе. Снимки и общие блоки вне выбора могут уменьшить реальный выигрыш."""
+    return sum(estimate_groups(paths, exclude).values())
+
+
+def estimate_groups(paths, exclude=()):
+    """Общие блоки относятся к первому пути в порядке сортировки."""
     seen = set()
 
     def count(path):
-        s = os.lstat(path)
+        try:
+            s = os.lstat(path)
+        except FileNotFoundError:
+            return 0  # временные копии исчезают, пока идёт подсчёт
         size = s.st_blocks * 512
         if not size or not stat.S_ISREG(s.st_mode):
             return size
@@ -299,12 +307,16 @@ def estimate(paths, exclude=()):
         seen.add(key)
         return size
 
+    def failed(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
     def scan(path):
         if not os.path.isdir(path) or os.path.islink(path):
             return count(path)
         return sum(count(os.path.join(root, name))
-                   for root, _, files in os.walk(path, onerror=_raise_walk_error) for name in files)
+                   for root, _, files in os.walk(path, onerror=failed) for name in files)
 
     for path in exclude:
         scan(path)
-    return sum(scan(path) for path in sorted(set(paths)))
+    return {path: scan(path) for path in sorted(set(paths))}

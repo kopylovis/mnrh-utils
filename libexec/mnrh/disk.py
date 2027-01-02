@@ -763,9 +763,10 @@ def size_col(n):
     return paint(f"{human(n):>9}", "36")
 
 
-def du_local(path):
+def du_local(path, ignore=None):
     """Размер без других томов внутри: образы симуляторов в /Library/Developer/CoreSimulator/Volumes, DeviceFS."""
-    m = re.match(r"(\d+)", run(["du", "-skx", "--", path], timeout=300))
+    flags = ["-I", ignore] if ignore else []
+    m = re.match(r"(\d+)", run(["du", "-skx", *flags, "--", path], timeout=300))
     return int(m.group(1)) * 1024 if m else 0
 
 
@@ -800,6 +801,45 @@ def top_limit():
     return 15
 
 
+CHROME = "/Applications/Google Chrome.app"
+CHROME_CLONES = os.path.join(os.path.dirname(USER_TEMP), "X", "com.google.Chrome.code_sign_clone")
+
+
+def top_sizes(paths):
+    """Временные копии Chrome делят блоки с приложением и друг с другом."""
+    if not os.path.isdir(CHROME_CLONES):
+        return sizes_of(paths, du_local)
+    parents, copies = set(), []
+    for path in paths:
+        real = os.path.realpath(path)
+        if real == CHROME_CLONES or dt.under(real, CHROME_CLONES):
+            copies.append(path)
+        elif dt.under(CHROME_CLONES, real):
+            parents.add(path)
+    if not copies and not parents:
+        return sizes_of(paths, du_local)
+
+    def size(path):
+        return du_local(path, ignore=os.path.basename(CHROME_CLONES)) if path in parents else du_local(path)
+
+    regular = sorted(set(paths).difference(copies))
+    exclude = [CHROME] if os.path.isdir(CHROME) else []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        estimate = pool.submit(dt.estimate_groups, copies or [CHROME_CLONES], exclude)
+        found = sizes_of(regular, size)
+        try:
+            extra = estimate.result()
+        except OSError:
+            print("Не удалось оценить клоны Chrome. Их размер не включён в итог.")
+            return found
+    if copies:
+        found.update(extra)
+    else:
+        found[next(iter(parents))] += extra[CHROME_CLONES]
+    print(f"Клоны Chrome · {human(sum(extra.values()))} без повторного учёта общих блоков (оценка APFS).")
+    return found
+
+
 def disk_audit():
     print(paint("Дополнительная проверка · только просмотр", "1;34"))
     system = {f"{VOLUME}/macOS Install Data": "остатки установщика macOS",
@@ -814,11 +854,9 @@ def disk_audit():
         if size >= MIN_SHOW:
             print(f"  {size_col(size)}  {label} · {tilde(path)}")
 
-    clones = os.path.join(os.path.dirname(USER_TEMP), "X", "com.google.Chrome.code_sign_clone")
-    chrome = "/Applications/Google Chrome.app"
-    if os.path.isdir(clones) and os.path.isdir(chrome):
+    if os.path.isdir(CHROME_CLONES) and os.path.isdir(CHROME):
         try:
-            extra = dt.estimate([clones], exclude=[chrome])
+            extra = dt.estimate([CHROME_CLONES], exclude=[CHROME])
             print(f"  {size_col(extra)}  копии Chrome сверх установленной версии · оценка APFS")
         except OSError:
             print("  Не удалось оценить копии Chrome.")
@@ -849,7 +887,7 @@ def disk_top():
         if not os.path.isdir(path):
             sys.exit(f"mnrh disk top: нет такой папки {rest[0]}")
         print(paint(f"{tilde(path)}, считаю размеры…", "2"))
-        found = sizes_of(children(path), du_local)
+        found = top_sizes(children(path))
         top_lines(found, limit)
         print(paint(f"  {human(sum(found.values())):>9}  всего", "1"))
         print(paint("Глубже: mnrh disk top <папка>. Что из этого можно почистить: mnrh disk", "2"))
@@ -869,7 +907,7 @@ def disk_top():
              ("/private/var/vm", "swap и образ сна /private/var/vm"), ("/Users/Shared", "/Users/Shared")]
     whole = [(p, label) for p, label in whole if os.path.isdir(p)]
     # -x: смонтированные внутри тома не входят в этот диск, иначе /Library раздувают runtime симуляторов.
-    found = sizes_of([c for kids in split.values() for c in kids] + [p for p, _ in whole], du_local)
+    found = top_sizes([c for kids in split.values() for c in kids] + [p for p, _ in whole])
     part = {d: {c: found[c] for c in kids} for d, kids in split.items()}
     part[HOME][lib] = sum(part[lib].values())
     big = {d: sum(v.values()) for d, v in part.items() if d != lib}
@@ -885,11 +923,13 @@ def disk_top():
         if p == HOME:
             print(paint(f"  {'':>9}  в ~/Library:", "2"))
             top_lines(part[lib], 6, indent="    ", min_size=BIG)
-    rest_size = max(used - sum(big.values()), 0)
-    print(f"{size_col(rest_size)}  {paint('macOS, снимки Time Machine и то, что нельзя прочитать без прав', '1')}")
+    rest_size = used - sum(big.values())
+    if rest_size > 0:
+        print(f"{size_col(rest_size)}  macOS, снимки и недоступные папки · оценка по разнице")
+    else:
+        print("Остаток не определён: сумма размеров папок достигла занятого объёма.")
     print()
-    print(paint("Часть папок закрыта правами macOS (Корзина, почта, данные других пользователей), "
-                "их размер попал в последнюю строку.", "2"))
+    print(paint("Часть папок закрыта правами macOS. Размеры других папок могут пересекаться из-за APFS.", "2"))
     print(paint("Глубже: mnrh disk top ~/Library. Что можно почистить: mnrh disk", "2"))
 
 
